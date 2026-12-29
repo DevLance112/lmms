@@ -35,6 +35,14 @@ ADD_SUBDIRECTORY(tracks)
 
 LIST(APPEND LMMS_SRCS ${LMMS_COMMON_SRCS})
 
+if(LMMS_HAVE_VOCAL_RECORDER)
+	list(APPEND LMMS_SRCS
+		core/audio/VocalRecorder.cpp
+		core/VocalTakeWriter.cpp
+		gui/modals/VocalRecordingDialog.cpp
+	)
+endif()
+
 IF(WANT_QT6)
 	QT6_WRAP_UI(LMMS_UI_OUT ${LMMS_UIS})
 ELSE()

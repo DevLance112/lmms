@@ -1,3 +1,8 @@
+> **Experimental Windows fork** · The Song Editor can record vocals directly to a new sample track using SDL.
+> See [Record a vocal take](doc/Windows-vocal-recording.md) for controls, storage and build steps, or
+> [Recording research](doc/Windows-recording-research.md) for 14 prioritized investigations and test criteria.
+> The download links below point to upstream LMMS releases.
+
 <div align="center">
 	<h1>
 	<img src="https://raw.githubusercontent.com/LMMS/artwork/master/Icon%20%26%20Mimetypes/lmms-64x64.svg" alt="LMMS Logo"><br>LMMS

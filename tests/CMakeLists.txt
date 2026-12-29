@@ -12,6 +12,10 @@ set(LMMS_TESTS
 	src/tracks/AutomationTrackTest.cpp
 )
 
+if(LMMS_HAVE_VOCAL_RECORDER)
+	list(APPEND LMMS_TESTS VocalTakeWriterTest.cpp VocalRecorderTest.cpp VocalRecordingDialogTest.cpp)
+endif()
+
 foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 	# TODO CMake 3.20: Use cmake_path
 	get_filename_component(LMMS_TEST_NAME ${LMMS_TEST_SRC} NAME_WE)

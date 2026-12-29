@@ -59,6 +59,9 @@
 #include "TimeDisplayWidget.h"
 #include "TimeLineWidget.h"
 #include "TrackView.h"
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+#include "VocalRecordingDialog.h"
+#endif
 
 namespace lmms::gui
 {
@@ -909,7 +912,11 @@ ComboBoxModel *SongEditor::snappingModel() const
 
 
 SongEditorWindow::SongEditorWindow(Song* song) :
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	Editor(true, false),
+#else
 	Editor(Engine::audioEngine()->audioDev()->supportsCapture(), false),
+#endif
 	m_editor(new SongEditor(song)),
 	m_crtlAction( nullptr ),
 	m_snapSizeLabel( new QLabel( m_toolBar ) )
@@ -925,8 +932,15 @@ SongEditorWindow::SongEditorWindow(Song* song) :
 
 	// Set up buttons
 	m_playAction->setToolTip(tr("Play song (Space)"));
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	m_recordAction->setText(tr("Record vocals"));
+	m_recordAction->setToolTip(tr("Record vocals on a new sample track"));
+	m_recordAccompanyAction->setText(tr("Record vocals with song"));
+	m_recordAccompanyAction->setToolTip(tr("Record vocals while playing the song from the playhead"));
+#else
 	m_recordAction->setToolTip(tr("Record samples from Audio-device"));
 	m_recordAccompanyAction->setToolTip(tr("Record samples from Audio-device while playing song or pattern track"));
+#endif
 	m_stopAction->setToolTip(tr( "Stop song (Space)" ));
 
 
@@ -1088,9 +1102,13 @@ void SongEditorWindow::play()
 
 void SongEditorWindow::record()
 {
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	recordVocals(this, false);
+#else
 	m_editor->m_song->record();
 	m_editor->m_timeLine->setRecording(true);
 	m_editor->m_positionLine->setRecording(true);
+#endif
 }
 
 
@@ -1098,9 +1116,13 @@ void SongEditorWindow::record()
 
 void SongEditorWindow::recordAccompany()
 {
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	recordVocals(this, true);
+#else
 	m_editor->m_song->playAndRecord();
 	m_editor->m_timeLine->setRecording(true);
 	m_editor->m_positionLine->setRecording(true);
+#endif
 }
 
 

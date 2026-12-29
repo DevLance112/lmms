@@ -89,6 +89,11 @@ AudioSdl::AudioSdl(bool& _success_ful, AudioEngine* _audioEngine)
 	// Workaround for a race condition that causes SDL to segfault
 	SDL_Delay(50);
 
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	// The Windows recorder owns a capture stream only for the duration of a take.
+	// Do not start a second, always-on microphone through pushInputFrames().
+	m_supportsCapture = true;
+#else
 	m_inputAudioHandle = m_audioHandle;
 	m_inputAudioHandle.callback = sdlInputAudioCallback;
 
@@ -111,6 +116,7 @@ AudioSdl::AudioSdl(bool& _success_ful, AudioEngine* _audioEngine)
 		m_supportsCapture = false;
 		qWarning ( "Couldn't open SDL capture device: %s\n", SDL_GetError ());
 	}
+#endif
 }
 
 
@@ -132,7 +138,7 @@ AudioSdl::~AudioSdl()
 void AudioSdl::startProcessingImpl()
 {
 	SDL_PauseAudioDevice (m_outputDevice, 0);
-	SDL_PauseAudioDevice (m_inputDevice, 0);
+	if (m_inputDevice) { SDL_PauseAudioDevice(m_inputDevice, 0); }
 }
 
 
@@ -142,13 +148,13 @@ void AudioSdl::stopProcessingImpl()
 {
 	if( SDL_GetAudioDeviceStatus(m_outputDevice) == SDL_AUDIO_PLAYING )
 	{
-		SDL_LockAudioDevice (m_inputDevice);
+		if (m_inputDevice) { SDL_LockAudioDevice(m_inputDevice); }
 		SDL_LockAudioDevice (m_outputDevice);
 
-		SDL_PauseAudioDevice (m_inputDevice,	1);
+		if (m_inputDevice) { SDL_PauseAudioDevice(m_inputDevice, 1); }
 		SDL_PauseAudioDevice (m_outputDevice,	1);
 
-		SDL_UnlockAudioDevice (m_inputDevice);
+		if (m_inputDevice) { SDL_UnlockAudioDevice(m_inputDevice); }
 		SDL_UnlockAudioDevice (m_outputDevice);
 	}
 }
