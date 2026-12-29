@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <QtTest>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -11,14 +12,19 @@
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QtCore/qt_windows.h>
+#define SDL_MAIN_HANDLED
+#include <SDL2/SDL.h>
 
 #include "AudioSdl.h"
 #include "AutomationClip.h"
 #include "ConfigManager.h"
 #include "MidiDummy.h"
+#include "ProjectJournal.h"
 #include "SampleClip.h"
 #include "SampleDecoder.h"
 #include "Song.h"
+#include "VocalRecorder.h"
 #include "VocalRecordingDialog.h"
 #include "VocalTakeWriter.h"
 #include "VocalTiming.h"
@@ -84,10 +90,23 @@ private slots:
 		config->setWorkingDir(m_temp.path() + "/");
 		config->setValue("audioengine", "audiodev", AudioSdl::name());
 		config->setValue("audioengine", "mididev", MidiDummy::name());
+		// An explicit synthetic output lets us exercise opt-in monitoring
+		// without ever opening the user's playback or recording hardware.
+		QVERIFY(SDL_InitSubSystem(SDL_INIT_AUDIO) == 0);
+		QCOMPARE(QByteArray(SDL_GetCurrentAudioDriver()), QByteArray("disk"));
+		QCOMPARE(SDL_GetNumAudioDevices(0), 1);
+		const auto diskName = QString::fromUtf8(SDL_GetAudioDeviceName(0, 0));
+		config->setValue("audiosdl", "device", diskName);
 		Engine::init(false);
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		m_initialized = true;
 		if (!SDL_GetCurrentAudioDriver()) { QSKIP("SDL disk driver unavailable"); }
 		QCOMPARE(QByteArray(SDL_GetCurrentAudioDriver()), QByteArray("disk"));
+		auto sdl = dynamic_cast<AudioSdl*>(Engine::audioEngine()->audioDev());
+		QVERIFY(sdl);
+		QVERIFY2(!sdl->usedPlaybackFallback(), qPrintable(diskName));
+		QCOMPARE(sdl->monitorOutputName(), diskName);
+		QVERIFY(sdl->canMonitorVocals());
 	}
 
 	void cleanupTestCase()
@@ -401,10 +420,11 @@ private slots:
 		QVERIFY(song->guiSaveProjectAs(current.filePath("song.mmp")));
 		auto& timeline = song->getTimeline(Song::PlayMode::Song);
 		auto automation = AutomationClip::globalAutomationClip(&song->tempoModel());
-		enum class Trial { Loop, AutomatedTempo, LoopAfterOpening };
-		for (auto trial : {Trial::Loop, Trial::AutomatedTempo, Trial::LoopAfterOpening})
+		enum class Trial { TooShort, AutomatedTempo, LoopAfterOpening };
+		for (auto trial : {Trial::TooShort, Trial::AutomatedTempo, Trial::LoopAfterOpening})
 		{
-			timeline.setLoopEnabled(trial == Trial::Loop);
+			timeline.setLoopPoints(1, 2);
+			timeline.setLoopEnabled(trial == Trial::TooShort);
 			if (trial == Trial::AutomatedTempo)
 			{
 				automation->putValue(0, 120.f, false);
@@ -440,8 +460,8 @@ private slots:
 	{
 		auto song = Engine::getSong();
 		auto& timeline = song->getTimeline(Song::PlayMode::Song);
-		enum class Trial { Seek, Loop, Tempo, Pause };
-		for (auto trial : {Trial::Seek, Trial::Loop, Trial::Tempo, Trial::Pause})
+		enum class Trial { Seek, Loop, Tempo, Pause, EditLoop, SeekInsideLoop };
+		for (auto trial : {Trial::Seek, Trial::Loop, Trial::Tempo, Trial::Pause, Trial::EditLoop, Trial::SeekInsideLoop})
 		{
 			song->clearProject();
 			song->setTempo(120);
@@ -449,6 +469,8 @@ private slots:
 			QVERIFY(QDir().mkpath(current.path()));
 			QVERIFY(song->guiSaveProjectAs(current.filePath("song.mmp")));
 			song->setPlayPos(233, Song::PlayMode::Song);
+			timeline.setLoopPoints(233, 425);
+			timeline.setLoopEnabled(trial == Trial::EditLoop || trial == Trial::SeekInsideLoop);
 			bool started = false;
 			bool changed = false;
 			QString warning;
@@ -477,12 +499,15 @@ private slots:
 				switch (trial)
 				{
 				case Trial::Seek: song->setPlayPos(39, Song::PlayMode::Song); break;
+				case Trial::SeekInsideLoop: song->setPlayPos(277, Song::PlayMode::Song); break;
+				case Trial::EditLoop: timeline.setLoopBegin(211); timeline.setLoopBegin(233); break;
 				case Trial::Loop: timeline.setLoopEnabled(true); timeline.setLoopEnabled(false); break;
 				case Trial::Tempo: song->setTempo(136); song->setTempo(120); break;
 				case Trial::Pause: song->togglePause(); song->togglePause(); break;
 				}
 			});
 			QVERIFY2(changed, qPrintable(warning));
+			timeline.setLoopEnabled(false);
 			QVERIFY(song->isStopped());
 			QCOMPARE(song->countTracks(), 1);
 			QCOMPARE(song->tracks().front()->numOfClips(), 1);
@@ -697,6 +722,155 @@ private slots:
 			const auto guard = engine->requestChangesGuard();
 			QVERIFY(engine->playHandles().empty());
 		}
+	}
+	void loopPasses_data()
+	{
+		QTest::addColumn<bool>("preview");
+		QTest::newRow("meter") << false;
+		QTest::newRow("waveform") << true;
+	}
+
+	void loopPasses()
+	{
+		QFETCH(bool, preview);
+		auto song = Engine::getSong();
+		song->clearProject();
+		song->setTempo(120);
+		auto& timeline = song->getTimeline(Song::PlayMode::Song);
+		timeline.setLoopPoints(307, 331); // 250 ms, exactly 12000 input frames
+		timeline.setLoopEnabled(true);
+		timeline.setTicks(380);
+		const QDir project(m_temp.filePath(preview ? "with preview" : "meter only"));
+		QVERIFY(QDir().mkpath(project.path()));
+		const auto path = project.filePath("loop.mmp");
+		QVERIFY(song->guiSaveProjectAs(path));
+		Engine::projectJournal()->setJournalling(true);
+		const QDir directory(project.filePath("Recordings"));
+		QFile input("sdlaudio-in.raw");
+		QVERIFY(input.open(QIODevice::WriteOnly | QIODevice::Truncate));
+		std::vector<float> signal(2 * 48000 * 6);
+		for (int i = 0; i < 48000 * 6; ++i)
+		{
+			signal[2 * i] = (i % 1024 + 1) / 2048.f;
+			signal[2 * i + 1] = -(i % 503 + 1) / 512.f;
+		}
+		const qint64 bytes = signal.size() * sizeof(float);
+		QCOMPARE(input.write(reinterpret_cast<const char*>(signal.data()), bytes), bytes);
+		input.close();
+
+		const auto cpuMs = [] {
+			FILETIME created{}, exited{}, kernel{}, user{};
+			GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+			const auto ticks = [](FILETIME t) { return (quint64(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+			return (ticks(kernel) + ticks(user)) / 10000.;
+		};
+		QElapsedTimer elapsed;
+		double cpu = 0;
+		int resizes = 0;
+		int wraps = 0;
+		bool live = false;
+		bool colored = false;
+		QObject counter;
+		connect(&timeline, &Timeline::positionJumped, &counter, [&] { ++wraps; }, Qt::QueuedConnection);
+		driveRecordingDialog(true, [&](QDialog* dialog) {
+			if (auto message = qobject_cast<QMessageBox*>(dialog)) { QFAIL(qPrintable(message->text())); }
+			auto action = dialog->findChild<QPushButton*>("recordVocalTake");
+			auto channels = dialog->findChild<QComboBox*>("vocalChannel");
+			auto monitor = dialog->findChild<QCheckBox*>("vocalMonitor");
+			auto monitorStatus = dialog->findChild<QLabel*>("monitorStatus");
+			auto show = dialog->findChild<QCheckBox*>("showVocalPreview");
+			auto view = dialog->findChild<QWidget*>("vocalPreview");
+			auto status = dialog->findChild<QLabel*>("vocalStatus");
+			QVERIFY(action && channels && monitor && monitorStatus && show && view && status);
+			if (!elapsed.isValid())
+			{
+				QVERIFY(!monitor->isChecked());
+				QVERIFY(monitor->isEnabled());
+				monitor->click();
+				channels->setCurrentIndex(channels->findData(static_cast<int>(VocalRecorder::Input::Split)));
+				QVERIFY(!dialog->findChild<QPushButton*>("measureVocalDelay")->isEnabled());
+				dialog->findChild<QSpinBox*>()->setValue(10); // one tick, 500 frames
+				auto passes = dialog->findChild<QSpinBox*>("vocalPassCount");
+				QVERIFY(passes && passes->isVisible());
+				QCOMPARE(passes->maximum(), 50);
+				passes->setValue(10);
+				show->setChecked(preview);
+				cpu = cpuMs();
+				elapsed.start();
+				QTimer::singleShot(0, action, &QPushButton::click);
+				return;
+			}
+			QVERIFY(song->isPlaying());
+			QCOMPARE(view->isVisible(), preview);
+			dialog->resize(resizes % 2 ? 660 : 490, resizes % 3 ? 530 : 590);
+			++resizes;
+			if (resizes == 16 || resizes == 24) { monitor->click(); }
+			live |= monitorStatus->text().contains("ms plus device");
+			if (preview && !colored && elapsed.elapsed() > 1200)
+			{
+				const auto pixels = view->grab().toImage();
+				bool left = false, right = false;
+				for (int y = 0; y < pixels.height(); ++y)
+				for (int x = pixels.width() / 2; x < pixels.width(); ++x)
+				{
+					left |= y < pixels.height() / 2 && pixels.pixelColor(x, y) == QColor(110, 222, 171);
+					right |= y > pixels.height() / 2 && pixels.pixelColor(x, y) == QColor(121, 192, 255);
+				}
+				colored = left && right;
+			}
+		});
+		qInfo() << "ten split passes, preview" << preview << "resizes" << resizes
+			<< "wraps" << wraps << "wall_ms" << elapsed.elapsed() << "cpu_ms" << cpuMs() - cpu;
+		QVERIFY(live);
+		QCOMPARE(colored, preview);
+		QVERIFY(resizes >= 10 && wraps > 0);
+		QVERIFY(song->isStopped());
+		QCOMPARE(song->countTracks(), 20);
+		QCOMPARE(directory.entryList({"*.wav"}, QDir::Files).size(), 20);
+		QVERIFY(directory.entryList({"*.part"}, QDir::Files | QDir::Hidden).isEmpty());
+		int total[2]{};
+		for (int i = 0; i < 20; ++i)
+		{
+			auto track = song->tracks().at(i);
+			QCOMPARE(track->isMuted(), i / 2 != 9);
+			QVERIFY(track->name().contains(i % 2 ? "Right" : "Left"));
+			auto clip = dynamic_cast<SampleClip*>(track->getClip(0));
+			QVERIFY(clip);
+			QCOMPARE(clip->startPosition().getTicks(), 307);
+			QCOMPARE(clip->startTimeOffset().getTicks(), i < 2 ? -1 : 0);
+			QCOMPARE(clip->length().getTicks(), 24);
+			QCOMPARE(clip->sample().sampleSize(), i < 2 ? 12500 : 12000);
+			for (const auto& frame : clip->sample().buffer())
+			{
+				const auto expected = signal[2 * total[i % 2]++ + i % 2];
+				QCOMPARE(frame.left(), expected);
+				QCOMPARE(frame.right(), expected);
+			}
+		}
+		QCOMPARE(total[0], total[1]);
+		QCOMPARE(total[0], 120500);
+		for (int i = 19; i >= 0; --i)
+		{
+			Engine::projectJournal()->undo();
+			QCOMPARE(song->tracks().at(i)->numOfClips(), 0);
+		}
+		QCOMPARE(directory.entryList({"*.wav"}, QDir::Files).size(), 20);
+		for (int i = 0; i < 20; ++i)
+		{
+			Engine::projectJournal()->redo();
+			QCOMPARE(song->tracks().at(i)->numOfClips(), 1);
+		}
+		QVERIFY(song->guiSaveProject());
+		song->clearProject();
+		song->loadProject(path);
+		QCOMPARE(song->countTracks(), 20);
+		for (int i = 0; i < 20; ++i)
+		{
+			QCOMPARE(song->tracks().at(i)->isMuted(), i / 2 != 9);
+			QCOMPARE(song->tracks().at(i)->numOfClips(), 1);
+		}
+		timeline.setLoopEnabled(false);
+		song->clearProject();
 	}
 };
 

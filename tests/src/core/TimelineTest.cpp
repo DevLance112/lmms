@@ -113,6 +113,27 @@ private slots:
 		QCOMPARE(static_cast<int>(timeline.getElapsedSeconds() * 1000), static_cast<int>(25 * secondsPerTick * 1000));
 	}
 
+	void naturalLoopAndManualSeek()
+	{
+		using namespace lmms;
+		Timeline timeline;
+		QSignalSpy jumps(&timeline, &Timeline::positionJumped);
+		QSignalSpy seeks(&timeline, &Timeline::positionSeeked);
+		QSignalSpy edits(&timeline, &Timeline::loopPointsChanged);
+		timeline.setLoopPoints(48, 96);
+		timeline.setLoopPoints(96, 48);
+		QCOMPARE(edits.count(), 1);
+		timeline.setLoopBegin(49);
+		timeline.setLoopEnd(97);
+		QCOMPARE(edits.count(), 3);
+		timeline.setTicks(49, true, true);
+		QCOMPARE(jumps.count(), 1);
+		QCOMPARE(seeks.count(), 0);
+		timeline.setTicks(49);
+		QCOMPARE(jumps.count(), 2);
+		QCOMPARE(seeks.count(), 1);
+	}
+
 };
 
 QTEST_GUILESS_MAIN(TimelineTest)

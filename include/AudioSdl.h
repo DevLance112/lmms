@@ -39,6 +39,8 @@ class QComboBox;
 namespace lmms
 {
 
+class VocalMonitor;
+
 class AudioSdl : public AudioDevice
 {
 public:
@@ -46,6 +48,14 @@ public:
 	~AudioSdl() override;
 
 	bool usedPlaybackFallback() const { return m_playbackFallback; }
+
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	// GUI thread only. Monitoring always requires a named, available output.
+	QString monitorOutputName() const { return m_playbackFallback ? QString{} : m_playbackName; }
+	bool canMonitorVocals() const;
+	bool startVocalMonitor(VocalMonitor& monitor);
+	void stopVocalMonitor(VocalMonitor& monitor);
+#endif
 
 	inline static QString name()
 	{
@@ -87,6 +97,10 @@ private:
 	SDL_AudioSpec m_audioHandle{};
 	SDL_AudioDeviceID m_outputDevice = 0;
 	bool m_playbackFallback = false;
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	QString m_playbackName;
+	VocalMonitor* m_monitor = nullptr; // Changed only with the output callback locked out.
+#endif
 
 	SDL_AudioSpec m_inputAudioHandle{};
 	SDL_AudioDeviceID m_inputDevice = 0;

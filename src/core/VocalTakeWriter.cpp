@@ -73,7 +73,7 @@ bool VocalTakeWriter::writeHeader()
 	return m_file.write(wavHeader(m_sampleRate, m_frames)) == HeaderBytes && syncFile(m_file);
 }
 
-bool VocalTakeWriter::open(const QString& directory, int sampleRate)
+bool VocalTakeWriter::open(const QString& directory, int sampleRate, int pass, int channel)
 {
 	if (m_sampleRate != 0 || !m_error.isEmpty()) { return fail(tr("This take has already been used.")); }
 	if (sampleRate <= 0 || sampleRate > std::numeric_limits<quint32>::max() / FrameBytes)
@@ -87,8 +87,10 @@ bool VocalTakeWriter::open(const QString& directory, int sampleRate)
 	}
 
 	m_sampleRate = sampleRate;
-	const auto stamp = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
-	m_file.setFileTemplate(dir.absoluteFilePath("Vocal-" + stamp + "-XXXXXX.part"));
+	auto stem = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+	if (pass >= 0) { stem += QStringLiteral("-P%1").arg(pass + 1, 3, 10, QLatin1Char('0')); }
+	if (channel >= 0) { stem += channel == 0 ? "-L" : "-R"; }
+	m_file.setFileTemplate(dir.absoluteFilePath("Vocal-" + stem + "-XXXXXX.part"));
 	if (!m_file.open() || !writeHeader())
 	{
 		const auto error = m_file.errorString();

@@ -11,6 +11,7 @@
 #include <QCoreApplication>
 #include <SDL2/SDL_version.h>
 
+#include "VocalMonitor.h"
 #include "VocalTakeWriter.h"
 
 namespace lmms {
@@ -18,6 +19,48 @@ namespace lmms {
 VocalRecorder::~VocalRecorder()
 {
 	stop();
+}
+
+void VocalRecorder::setLoop(double framesPerPass, int leadFrames, int passes)
+{
+	if (m_started || m_stopped) { return; }
+	if (!std::isfinite(framesPerPass) || framesPerPass > SampleRate * MaxSeconds
+		|| (framesPerPass != 0 && framesPerPass < 1) || leadFrames < 0 || leadFrames > SampleRate
+		|| passes < 0 || passes > MaxPasses || (passes && (framesPerPass < 1
+			|| leadFrames + std::llround(framesPerPass * passes) > static_cast<long long>(m_frameLimit))))
+	{
+		m_framesPerPass = -1;
+		return;
+	}
+	m_framesPerPass = framesPerPass;
+	m_leadFrames = leadFrames;
+	m_requestedPasses = passes;
+	m_sessionLimit = endOfPass((passes ? passes : MaxPasses) - 1);
+}
+
+std::size_t VocalRecorder::endOfPass(int pass) const
+{
+	if (m_framesPerPass <= 0) { return m_frameLimit; }
+	// Round absolute boundaries so fractional samples do not accumulate across passes.
+	return std::min<std::size_t>(m_frameLimit, m_leadFrames + std::llround((pass + 1) * m_framesPerPass));
+}
+
+QVector<float> VocalRecorder::preview(int channel) const
+{
+	if (channel < 0 || channel > 1) { return {}; }
+	const auto& source = m_preview[channel];
+	QVector<float> peaks;
+	// The writer never waits on painting or resizing. Retry a snapshot if the
+	// writer wrapped onto its oldest element while the GUI was descheduled.
+	for (int attempt = 0; attempt < 3; ++attempt)
+	{
+		const int end = source.count.load();
+		const int start = std::max(0, end - PreviewBins);
+		peaks.resize(end - start);
+		for (int i = start; i < end; ++i) { peaks[i - start] = source.bins[i % source.bins.size()].load(); }
+		if (end == source.count.load()) { return peaks; }
+	}
+	return {};
 }
 
 QString VocalRecorder::validateDevice(const QString& name, const QStringList& inputs)
@@ -45,12 +88,12 @@ QString VocalRecorder::validateFormat(const SDL_AudioSpec& spec, Input input)
 			"The input reports %1 channels. Choose a mono or stereo recording device in Windows.")
 			.arg(static_cast<int>(spec.channels));
 	}
-	if (spec.channels == 1 && input == Input::Right)
+	if (spec.channels == 1 && (input == Input::Right || input == Input::Split))
 	{
 		return QCoreApplication::translate("VocalRecorder",
 			"This microphone has only one channel. Choose Mono mix or Left only.");
 	}
-	if (input != Input::Mix && input != Input::Left && input != Input::Right)
+	if (input != Input::Mix && input != Input::Left && input != Input::Right && input != Input::Split)
 	{
 		return QCoreApplication::translate("VocalRecorder", "Select a valid microphone channel.");
 	}
@@ -79,6 +122,14 @@ int SDLCALL VocalRecorder::watchDevice(void* user, SDL_Event* event) noexcept
 bool VocalRecorder::start(const QString& device, Input input, const QString& directory)
 {
 	if (m_device || m_stopped) { return false; }
+	if (m_framesPerPass < 0 || (input == Input::Split && m_requestedPasses > MaxPasses / 2))
+	{
+		m_result.error = QCoreApplication::translate("VocalRecorder",
+			"Check loop length, pass count and input delay. The session must fit within ten minutes and 100 WAVs.");
+		stop();
+		return false;
+	}
+	if (input == Input::Split && !m_requestedPasses) { m_sessionLimit = endOfPass(MaxPasses / 2 - 1); }
 
 	// SDL2-compat can perform an implicit downmix even with channel changes
 	// allowed, so request the preferred layout wherever SDL can report one.
@@ -108,6 +159,14 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 #if SDL_VERSION_ATLEAST(2, 24, 0)
 	else if (!rawFile && SDL_GetDefaultAudioInfo(nullptr, &preferred, 1) != 0) { preferred = {}; }
 #endif
+
+	if (input == Input::Split && !rawFile && !preferred.channels)
+	{
+		m_result.error = QCoreApplication::translate("VocalRecorder",
+			"Cannot confirm two input channels. Select a named stereo input or use Mono mix.");
+		stop();
+		return false;
+	}
 
 	SDL_AudioSpec desired{};
 	desired.freq = SampleRate;
@@ -197,98 +256,168 @@ void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexce
 
 	// Reject an entire packet on overflow. Only the take limit can intentionally
 	// split a packet. Never splice the two sides of a dropout together.
-	const auto count = std::min(frames, self.m_frameLimit - self.m_accepted);
+	const auto count = std::min(frames, self.m_sessionLimit - self.m_accepted);
 	if (count > self.m_audio.free() / channels)
 	{
 		self.m_captureEnd.store(CaptureEnd::Overrun);
 		return;
 	}
-	const auto written = self.m_audio.write(reinterpret_cast<const float*>(bytes), count * channels);
+	const auto* samples = reinterpret_cast<const float*>(bytes);
+	const auto written = self.m_audio.write(samples, count * channels);
 	self.m_accepted += written / channels;
+	if (self.m_monitor && written) { self.m_monitor->push(samples, written / channels, channels); }
 	if (written != count * channels) { self.m_captureEnd.store(CaptureEnd::Overrun); }
-	else if (self.m_accepted == self.m_frameLimit) { self.m_captureEnd.store(CaptureEnd::Limit); }
+	else if (self.m_accepted == self.m_sessionLimit) { self.m_captureEnd.store(CaptureEnd::Limit); }
+}
+
+void VocalRecorder::Preview::add(float magnitude)
+{
+	peak = std::max(peak, magnitude);
+	if (++frames == SampleRate / 50)
+	{
+		const int index = count.load();
+		bins[index % bins.size()].store(peak);
+		count.store(index + 1);
+		peak = 0.f;
+		frames = 0;
+	}
 }
 
 void VocalRecorder::writeTake(QString directory, Input input, std::promise<bool> ready)
 try
 {
-	VocalTakeWriter writer;
-	if (!writer.open(directory, SampleRate))
-	{
-		m_result.error = writer.errorString();
-		ready.set_value(false);
-		return;
-	}
-	ready.set_value(true);
-
-	std::array<float, 4096> mono;
+	const bool split = input == Input::Split;
+	const int outputs = split ? 2 : 1;
+	const int passes = m_framesPerPass > 0 ? MaxPasses / outputs : 1;
+	m_result.takes.reserve(passes * outputs);
+	std::array<std::array<float, 4096>, 2> audio;
 	float leftPeak = 0.f;
 	float rightPeak = 0.f;
 	double stereoEnergy = 0.;
 	double mixEnergy = 0.;
-	for (;;)
-	{
-		// Both signals follow the last accepted packet. A UI report of device
-		// loss alone cannot guarantee this until SDL_CloseAudioDevice returns.
-		const bool stopped = m_stopped.load() || m_captureEnd.load() != CaptureEnd::None;
-		if (m_reader.empty())
-		{
-			if (stopped) { break; }
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
-			continue;
-		}
 
-		int count;
-		float peak = 0.f;
+	const auto waitForAudio = [this] {
+		for (;;)
 		{
-			const auto channels = m_channels.load();
-			const auto samples = m_reader.read_max(channels * mono.size());
-			count = static_cast<int>(samples.size() / channels);
-			for (int i = 0; i < count; ++i)
+			// Observe the end signal before checking for the final callback's data.
+			const bool stopped = m_stopped.load() || m_captureEnd.load() != CaptureEnd::None;
+			if (!m_reader.empty()) { return true; }
+			if (stopped) { return false; }
+			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+		}
+	};
+
+	for (int pass = 0; pass < passes; ++pass)
+	{
+		// Open the first files before activating the microphone. Later passes
+		// wait for at least one frame to avoid an empty file at an exact stop.
+		if (pass && !waitForAudio()) { break; }
+		std::array<VocalTakeWriter, 2> writers;
+		for (int ch = 0; ch < outputs; ++ch)
+		{
+			if (!writers[ch].open(directory, SampleRate, passes > 1 ? pass : -1, split ? ch : -1))
 			{
-				if (channels == 1) { mono[i] = samples[i]; }
-				else
+				m_result.error = writers[ch].errorString();
+				if (!pass) { ready.set_value(false); }
+				m_finished.store(true);
+				return;
+			}
+		}
+		if (!pass) { ready.set_value(true); }
+
+		const int start = m_result.frames;
+		const int end = static_cast<int>(endOfPass(pass));
+		while (m_result.frames < end && waitForAudio())
+		{
+			int count;
+			float peak = 0.f;
+			{
+				const auto channels = m_channels.load();
+				const auto remaining = std::min<std::size_t>(audio[0].size(), end - m_result.frames);
+				const auto samples = m_reader.read_max(channels * remaining);
+				count = static_cast<int>(samples.size() / channels);
+				for (int i = 0; i < count; ++i)
 				{
-					const float left = samples[2 * i];
-					const float right = samples[2 * i + 1];
-					leftPeak = std::max(leftPeak, std::abs(left));
-					rightPeak = std::max(rightPeak, std::abs(right));
-					mono[i] = input == Input::Left ? left : input == Input::Right ? right : (left + right) * 0.5f;
-					if (input == Input::Mix)
+					if (channels == 1) { audio[0][i] = samples[i]; }
+					else
 					{
-						stereoEnergy += left * left + right * right;
-						mixEnergy += mono[i] * mono[i];
+						const float left = samples[2 * i];
+						const float right = samples[2 * i + 1];
+						leftPeak = std::max(leftPeak, std::abs(left));
+						rightPeak = std::max(rightPeak, std::abs(right));
+						if (input == Input::Mix)
+						{
+							audio[0][i] = (left + right) * 0.5f;
+							stereoEnergy += left * left + right * right;
+							mixEnergy += audio[0][i] * audio[0][i];
+						}
+						else
+						{
+							audio[0][i] = input == Input::Right ? right : left;
+							if (split) { audio[1][i] = right; }
+						}
+					}
+					for (int ch = 0; ch < outputs; ++ch)
+					{
+						const auto magnitude = std::abs(audio[ch][i]);
+						peak = std::max(peak, magnitude);
+						m_preview[ch].add(magnitude);
 					}
 				}
-				peak = std::max(peak, std::abs(mono[i]));
+			} // Release the ring space before potentially slow disk I/O.
+			bool written = true;
+			for (int ch = 0; ch < outputs; ++ch)
+			{
+				if (!writers[ch].write(audio[ch].data(), count)) { written = false; }
 			}
-		} // Release the ring space before potentially slow disk I/O.
-		if (!writer.write(mono.data(), count)) { break; }
-		// Change the advice as more audio arrives. Never change gain or
-		// channel selection during a take, even if the first bar is silent.
-		auto issue = ChannelIssue::None;
-		if (leftPeak > QuietPeak && rightPeak <= QuietPeak && input != Input::Left)
-		{
-			issue = ChannelIssue::LeftOnly;
+			if (!written) { break; }
+
+			// Advice may change as more audio arrives. Never adjust gain or
+			// channel selection during a take, even if the first bar is silent.
+			auto issue = ChannelIssue::None;
+			if (leftPeak > QuietPeak && rightPeak <= QuietPeak && input != Input::Left)
+			{
+				issue = split ? ChannelIssue::SilentRight : ChannelIssue::LeftOnly;
+			}
+			else if (rightPeak > QuietPeak && leftPeak <= QuietPeak && input != Input::Right)
+			{
+				issue = split ? ChannelIssue::SilentLeft : ChannelIssue::RightOnly;
+			}
+			else if (leftPeak > QuietPeak && rightPeak > QuietPeak && mixEnergy < 0.005 * stereoEnergy)
+			{
+				issue = ChannelIssue::Cancellation;
+			}
+			m_channelIssue.store(issue);
+			m_result.frames += count;
+			m_frames.store(m_result.frames);
+			m_result.peak = std::max(m_result.peak, peak);
+			if (peak > m_peak.load()) { m_peak.store(peak); }
 		}
-		else if (rightPeak > QuietPeak && leftPeak <= QuietPeak && input != Input::Right)
+
+		// Always finalize both sides and retain every playable prefix. If only
+		// one side failed, count the common duration but keep its partner intact.
+		int common = end - start;
+		for (int ch = 0; ch < outputs; ++ch)
 		{
-			issue = ChannelIssue::RightOnly;
+			auto& writer = writers[ch];
+			if (!writer.finish())
+			{
+				if (!m_result.error.isEmpty()) { m_result.error += '\n'; }
+				m_result.error += writer.errorString();
+			}
+			const auto frames = static_cast<int>(writer.framesWritten());
+			common = std::min(common, frames);
+			const auto path = writer.filePath();
+			if (!path.isEmpty())
+			{
+				m_result.takes.push_back(Take{path, frames, pass, ch});
+				if (m_result.path.isEmpty()) { m_result.path = path; }
+			}
 		}
-		else if (leftPeak > QuietPeak && rightPeak > QuietPeak && mixEnergy < 0.005 * stereoEnergy)
-		{
-			// The mixed signal is over 20 dB below the mean input power.
-			issue = ChannelIssue::Cancellation;
-		}
-		m_channelIssue.store(issue);
-		m_frames.store(static_cast<int>(writer.framesWritten()));
-		m_result.peak = std::max(m_result.peak, peak);
-		if (peak > m_peak.load()) { m_peak.store(peak); }
+		m_result.frames = start + common;
+		m_frames.store(m_result.frames);
+		if (!m_result.error.isEmpty() || m_result.frames < end || end == static_cast<int>(m_sessionLimit)) { break; }
 	}
-	const bool complete = writer.finish();
-	m_result.frames = static_cast<int>(writer.framesWritten());
-	m_result.path = writer.filePath();
-	if (!complete) { m_result.error = writer.errorString(); }
 	m_result.channelWarning = channelWarning();
 	m_finished.store(true);
 }
@@ -311,6 +440,10 @@ QString VocalRecorder::channelWarning() const
 	case ChannelIssue::Cancellation:
 		return QCoreApplication::translate("VocalRecorder",
 			"The inputs nearly cancel in Mono mix. Choose Left only or Right only and record again.");
+	case ChannelIssue::SilentLeft:
+		return QCoreApplication::translate("VocalRecorder", "The left input is silent. Check its connection and gain.");
+	case ChannelIssue::SilentRight:
+		return QCoreApplication::translate("VocalRecorder", "The right input is silent. Check its connection and gain.");
 	case ChannelIssue::None: return {};
 	}
 	return {};
@@ -352,8 +485,11 @@ VocalRecorder::Result VocalRecorder::stop()
 		reason = QCoreApplication::translate("VocalRecorder", "The microphone supplied an invalid audio packet.");
 		break;
 	case CaptureEnd::Limit:
-		reason = QCoreApplication::translate("VocalRecorder",
-			"Recording stopped at the ten-minute limit. Start another take to continue.");
+		if (m_requestedPasses) { break; } // Intentional end, including a split inside an SDL packet.
+		reason = m_sessionLimit < m_frameLimit
+			? QCoreApplication::translate("VocalRecorder", "Recording stopped at the limit of %1 WAV files.").arg(MaxPasses)
+			: QCoreApplication::translate("VocalRecorder",
+				"Recording stopped at the ten-minute limit. Start another take to continue.");
 		break;
 	case CaptureEnd::None:
 		if (m_deviceLost.load())

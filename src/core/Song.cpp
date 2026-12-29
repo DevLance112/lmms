@@ -250,11 +250,13 @@ void Song::processNextBuffer()
 	// If the playback position is outside of the range [begin, end), move it to
 	// begin and inform interested parties.
 	// Returns true if the playback position was moved, else false.
-	const auto enforceLoop = [this](const TimePos& begin, const TimePos& end)
+	const auto enforceLoop = [this](const TimePos& begin, const TimePos& end, bool advancing = false)
 	{
 		if (getPlayPos() < begin || getPlayPos() >= end)
 		{
-			getTimeline().setTicks(begin.getTicks());
+			// A natural wrap still resets samples and LFOs. Unlike a manual
+			// seek, it does not interrupt an ongoing loop recording.
+			getTimeline().setTicks(begin.getTicks(), true, advancing && getPlayPos() == end);
 			return true;
 		}
 		return false;
@@ -301,7 +303,7 @@ void Song::processNextBuffer()
 					timeline.loopBegin().getTicks(), timeline.loopEnd().getTicks());
 
 				// Loop if necessary, and decrement the remaining loops if we did
-				if (enforceLoop(timeline.loopBegin(), timeline.loopEnd())
+				if (enforceLoop(timeline.loopBegin(), timeline.loopEnd(), true)
 					&& m_loopRenderRemaining > 1)
 				{
 					m_loopRenderRemaining--;

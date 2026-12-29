@@ -14,7 +14,8 @@ set(LMMS_TESTS
 
 if(LMMS_HAVE_VOCAL_RECORDER)
 	list(APPEND LMMS_TESTS VocalTakeWriterTest.cpp VocalRecorderTest.cpp VocalRecordingDialogTest.cpp
-		VocalBufferTest.cpp VocalHardwareTest.cpp VocalLongTakeTest.cpp VocalPlaybackTest.cpp)
+		VocalBufferTest.cpp VocalHardwareTest.cpp VocalLongTakeTest.cpp VocalPlaybackTest.cpp
+		VocalMonitorTest.cpp)
 endif()
 
 foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)

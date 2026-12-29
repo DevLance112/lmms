@@ -24,7 +24,6 @@
 #include "Timeline.h"
 
 #include <algorithm>
-#include <tuple>
 
 #include <QDomElement>
 
@@ -32,17 +31,21 @@ namespace lmms {
 
 void Timeline::setLoopBegin(TimePos begin)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(begin, TimePos{m_loopEnd});
+	setLoopPoints(begin, m_loopEnd);
 }
 
 void Timeline::setLoopEnd(TimePos end)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(TimePos{m_loopBegin}, end);
+	setLoopPoints(m_loopBegin, end);
 }
 
 void Timeline::setLoopPoints(TimePos begin, TimePos end)
 {
-	std::tie(m_loopBegin, m_loopEnd) = std::minmax(begin, end);
+	if (end < begin) { std::swap(begin, end); }
+	if (begin == m_loopBegin && end == m_loopEnd) { return; }
+	m_loopBegin = begin;
+	m_loopEnd = end;
+	emit loopPointsChanged();
 }
 
 void Timeline::setLoopEnabled(bool enabled)

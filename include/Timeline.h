@@ -51,12 +51,16 @@ public:
 
 	//! Forcefully sets the current ticks, resets the frame offset, and sets the elapsed seconds based on the global position (ignoring potential mid-song tempo changes)
 	//! Unless `jumped` is passed as false, this function will emit the `positionJumped` signal to allow other widgets to update accordingly.
-	void setTicks(tick_t ticks, bool jumped = true)
+	void setTicks(tick_t ticks, bool jumped = true, bool loopWrap = false)
 	{
 		m_pos.setTicks(ticks);
 		m_frameOffset = 0;
 		m_elapsedSeconds = ticks * Engine::framesPerTick() / Engine::audioEngine()->outputSampleRate();
-		if (jumped) { emit positionJumped(); }
+		if (jumped)
+		{
+			emit positionJumped();
+			if (!loopWrap) { emit positionSeeked(); }
+		}
 		emit positionChanged();
 	}
 
@@ -92,9 +96,12 @@ public:
 
 signals:
 	void loopEnabledChanged(bool enabled);
+	void loopPointsChanged();
 	void stopBehaviourChanged(lmms::Timeline::StopBehaviour behaviour);
 	void positionChanged();
 	void positionJumped();
+	//! A discontinuity other than normal playback crossing the loop end.
+	void positionSeeked();
 
 protected:
 	void saveSettings(QDomDocument& doc, QDomElement& element) override;

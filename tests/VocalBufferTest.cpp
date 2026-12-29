@@ -3,13 +3,16 @@
 #include <QtTest>
 #include <SDL2/SDL_version.h>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <span>
 #include <vector>
 
 #include "SampleDecoder.h"
+#include "VocalMonitor.h"
 #include "VocalRecorder.h"
+#include "VocalTakeWriter.h"
 
 namespace lmms {
 
@@ -73,6 +76,7 @@ private slots:
 		QVERIFY(VocalRecorder::validateFormat(spec, Input::Mix).isEmpty());
 		QVERIFY(VocalRecorder::validateFormat(spec, Input::Left).isEmpty());
 		QVERIFY(!VocalRecorder::validateFormat(spec, Input::Right).isEmpty());
+		QVERIFY(!VocalRecorder::validateFormat(spec, Input::Split).isEmpty());
 		for (int channels : {0, 3, 4, 6, 8})
 		{
 			spec.channels = channels;
@@ -81,6 +85,7 @@ private slots:
 		}
 		spec.channels = 2;
 		QVERIFY(VocalRecorder::validateFormat(spec, Input::Right).isEmpty());
+		QVERIFY(VocalRecorder::validateFormat(spec, Input::Split).isEmpty());
 		QVERIFY(!VocalRecorder::validateFormat(spec, static_cast<Input>(99)).isEmpty());
 		// Native rates may differ, but the callback must already be 48 kHz.
 		for (int rate : {0, 44100, 96000})
@@ -144,6 +149,234 @@ private slots:
 		check(Input::Right, 0.f, 0.5f, 0.5f, false);
 		check(Input::Right, 0.5f, 0.f, 0.f, true);
 		check(Input::Mix, 0.f, 0.f, 0.f, false);
+	}
+
+	void monitorKeepsBothInputsDry()
+	{
+		constexpr auto input = VocalRecorder::Input::Split;
+		VocalMonitor monitor{input, true}; // Enable the monitor's low cut.
+		monitor.setEnabled(true);
+		VocalRecorder recorder;
+		recorder.setMonitor(&monitor);
+		std::array<float, 2 * 1024> signal;
+		for (int i = 0; i < 1024; ++i)
+		{
+			signal[2 * i] = (i % 17 < 9) ? 0.5f : 0.125f;
+			signal[2 * i + 1] = (i % 29 < 10) ? -0.25f : -0.75f;
+		}
+		const auto expected = signal;
+		VocalRecorder::capture(&recorder, reinterpret_cast<Uint8*>(signal.data()), sizeof(signal));
+		VocalRecorder::capture(&recorder, reinterpret_cast<Uint8*>(signal.data()), sizeof(signal));
+		std::array<float, 2 * 256> backing;
+		backing.fill(0.375f);
+		monitor.mix(backing.data(), 256, 48000);
+		QVERIFY(backing[2] > 0.375f && backing[3] < 0.375f);
+		// Starve the monitor reader. The dry files must remain gap-free.
+		for (int block = 2; block < 12; ++block)
+		{
+			VocalRecorder::capture(&recorder, reinterpret_cast<Uint8*>(signal.data()), sizeof(signal));
+		}
+		recorder.m_stopped.store(true);
+		recorder.writeTake(m_temp.path(), input, {});
+		const auto result = recorder.stop();
+		QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+		QCOMPARE(result.frames, 12 * 1024);
+		QCOMPARE(result.takes.size(), 2);
+		for (int ch = 0; ch < 2; ++ch)
+		{
+			const auto wav = SampleDecoder::decode(result.takes[ch].path);
+			QVERIFY(wav && wav->data.size() == 12 * 1024);
+			for (int i = 0; i < 12 * 1024; ++i)
+			{
+				QCOMPARE(wav->data[i].left(), expected[2 * (i % 1024) + ch]);
+			}
+		}
+	}
+
+	void splitPassesAndTail()
+	{
+		// Nonintegral frame boundaries and irregular packets exercise both kinds
+		// of split. Only pass zero has the extra frames for input latency.
+		constexpr double duration = 12345.375;
+		constexpr int lead = 1203;
+		for (int tail : {0, 17})
+		{
+			const int total = lead + qRound(10 * duration) + tail;
+			VocalRecorder recorder;
+			recorder.setLoop(duration, lead);
+			for (int sent = 0; sent < total;)
+			{
+				const auto count = std::min(1709, total - sent);
+				send(recorder, sent, count);
+				sent += count;
+			}
+			recorder.m_stopped.store(true);
+			recorder.writeTake(m_temp.path(), VocalRecorder::Input::Split, {});
+			const auto result = recorder.stop();
+			QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+			QCOMPARE(result.frames, total);
+			QCOMPARE(result.acceptedFrames, quint64(total));
+			QCOMPARE(result.rejectedFrames, quint64{0});
+			QCOMPARE(result.takes.size(), tail ? 22 : 20);
+			QCOMPARE(result.path, result.takes.first().path);
+			QCOMPARE(result.peak, 0.5f);
+			QVERIFY(result.channelWarning.isEmpty());
+			QSet<QString> paths;
+			int at = 0;
+			for (int pass = 0; pass < result.takes.size() / 2; ++pass)
+			{
+				const auto end = std::min(total, lead + qRound((pass + 1) * duration));
+				for (int ch = 0; ch < 2; ++ch)
+				{
+					const auto& take = result.takes[pass * 2 + ch];
+					QCOMPARE(take.pass, pass);
+					QCOMPARE(take.channel, ch);
+					QCOMPARE(take.frames, end - at);
+					QVERIFY(!paths.contains(take.path));
+					paths.insert(take.path);
+					const auto tag = QString("-P%1-%2-").arg(pass + 1, 3, 10, QLatin1Char('0')).arg(ch ? "R" : "L");
+					QVERIFY(QFileInfo(take.path).fileName().contains(tag));
+					const auto wav = SampleDecoder::decode(take.path);
+					QVERIFY(wav && wav->data.size() == std::size_t(take.frames));
+					for (int i = 0; i < take.frames; ++i)
+					{
+						const auto sample = ch ? -0.5f : marker(at + i);
+						if (wav->data[i].left() != sample || wav->data[i].right() != sample)
+						{
+							QFAIL("A frame crossed channels, was lost or was duplicated");
+						}
+					}
+				}
+				at = end;
+			}
+			QCOMPARE(at, total);
+		}
+	}
+
+	void splitRecovery()
+	{
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		VocalRecorder recorder;
+		recorder.setLoop(4096);
+		std::promise<bool> ready;
+		auto opened = ready.get_future();
+		recorder.m_worker = std::thread(&VocalRecorder::writeTake, &recorder, directory.path(),
+			VocalRecorder::Input::Split, std::move(ready));
+		QVERIFY(opened.get());
+		send(recorder, 0, 7096);
+		QTRY_COMPARE_WITH_TIMEOUT(recorder.frames(), 7096, 3000);
+		const QDir folder{directory.path()};
+		// Pass one must already be durable while pass two is still active.
+		QCOMPARE(folder.entryList({"*-P001-*.wav"}, QDir::Files).size(), 2);
+		const auto parts = folder.entryList({"*-P002-R-*.part"}, QDir::Files | QDir::Hidden | QDir::System);
+		QCOMPARE(parts.size(), 1);
+		const auto partial = directory.filePath(parts.first());
+		QFile conflict{partial.chopped(5) + ".wav"};
+		QVERIFY(conflict.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+		conflict.close();
+		const auto result = recorder.stop();
+		QVERIFY(result.error.contains(partial));
+		QCOMPARE(result.takes.size(), 3);
+		QCOMPARE(result.takes.back().pass, 1);
+		QCOMPARE(result.takes.back().channel, 0);
+		QCOMPARE(result.takes.back().frames, 3000);
+		QCOMPARE(conflict.size(), 0);
+		QString error;
+		const auto recovered = VocalTakeWriter::recover(partial, error);
+		QVERIFY2(!recovered.isEmpty(), qPrintable(error));
+		const auto wav = SampleDecoder::decode(recovered);
+		QVERIFY(wav && wav->data.size() == 3000);
+		QCOMPARE(wav->data.front().left(), -0.5f);
+		QCOMPARE(wav->data.back().left(), -0.5f);
+	}
+
+	void previewWindow()
+	{
+		VocalRecorder recorder;
+		QVERIFY(recorder.preview().isEmpty());
+		std::promise<bool> ready;
+		auto opened = ready.get_future();
+		recorder.m_worker = std::thread(&VocalRecorder::writeTake, &recorder, m_temp.path(),
+			VocalRecorder::Input::Split, std::move(ready));
+		QVERIFY(opened.get());
+		constexpr int bin = 960;
+		int sent = 0;
+		// Keep each synthetic burst below the ring's guaranteed stereo capacity
+		// even as the reader and writer wrap around the end of storage.
+		for (int block : {bin - 1, 2, 120000, 120000, 120000, 122000})
+		{
+			send(recorder, sent, block);
+			sent += block;
+			QTRY_COMPARE_WITH_TIMEOUT(recorder.frames(), sent, 3000);
+			const auto left = recorder.preview();
+			const auto right = recorder.preview(1);
+			QCOMPARE(left.size(), std::min(sent / bin, 500));
+			QCOMPARE(right.size(), left.size());
+			for (int i = 0; i < left.size(); ++i)
+			{
+				QCOMPARE(left[i], marker((sent / bin - left.size() + i + 1) * bin - 1));
+				QCOMPARE(right[i], 0.5f);
+			}
+		}
+		QVERIFY(recorder.preview(-1).isEmpty());
+		QVERIFY(recorder.preview(2).isEmpty());
+		const auto result = recorder.stop();
+		QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+		QCOMPARE(result.takes.size(), 2);
+		QCOMPARE(result.frames, sent);
+		QCOMPARE(result.rejectedFrames, quint64{0});
+	}
+
+	void loopLimits()
+	{
+		for (int passes : {-1, 51, 101})
+		{
+			VocalRecorder invalid;
+			invalid.setLoop(12000, 0, passes);
+			QVERIFY(!invalid.start({}, VocalRecorder::Input::Split, m_temp.path()));
+			QVERIFY(!invalid.stop().error.isEmpty());
+		}
+		VocalRecorder tooLong;
+		tooLong.setLoop(14400000, 1, 2);
+		QVERIFY(!tooLong.start({}, VocalRecorder::Input::Mix, m_temp.path()));
+		VocalRecorder requested;
+		requested.setLoop(123.75, 350, 10);
+		send(requested, 0, 2048);
+		QVERIFY(requested.interrupted());
+		requested.writeTake(m_temp.path(), VocalRecorder::Input::Left, {});
+		const auto ended = requested.stop();
+		QVERIFY2(ended.error.isEmpty(), qPrintable(ended.error));
+		QCOMPARE(ended.takes.size(), 10);
+		QCOMPARE(ended.frames, 1588);
+		QCOMPARE(ended.rejectedFrames, quint64{460});
+		for (double duration : {-1., 0.9, 28800001., std::numeric_limits<double>::infinity(),
+			std::numeric_limits<double>::quiet_NaN()})
+		{
+			VocalRecorder invalid;
+			invalid.setLoop(duration);
+			QVERIFY(!invalid.start({}, VocalRecorder::Input::Mix, m_temp.path()));
+			QVERIFY(!invalid.stop().error.isEmpty());
+		}
+		for (int lead : {-1, 48001})
+		{
+			VocalRecorder invalid;
+			invalid.setLoop(24000, lead);
+			QVERIFY(!invalid.start({}, VocalRecorder::Input::Mix, m_temp.path()));
+		}
+		VocalRecorder recorder;
+		recorder.setLoop(123.75, 350);
+		constexpr int total = 12725;
+		send(recorder, 0, total + 20);
+		QVERIFY(recorder.interrupted());
+		recorder.writeTake(m_temp.path(), VocalRecorder::Input::Left, {});
+		const auto result = recorder.stop();
+		QVERIFY(!result.error.isEmpty());
+		QCOMPARE(result.takes.size(), VocalRecorder::MaxPasses);
+		QCOMPARE(result.frames, total);
+		QCOMPARE(result.rejectedFrames, quint64{20});
+		QCOMPARE(result.takes.back().pass, 99);
+		QCOMPARE(result.takes.back().frames, total - 350 - qRound(99 * 123.75));
 	}
 
 	void liveChannelAdvice()

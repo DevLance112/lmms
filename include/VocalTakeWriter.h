@@ -17,7 +17,8 @@ class VocalTakeWriter
 	Q_DECLARE_TR_FUNCTIONS(VocalTakeWriter)
 
 public:
-	bool open(const QString& directory, int sampleRate);
+	// Optional zero-based pass and channel identify files even before Stop.
+	bool open(const QString& directory, int sampleRate, int pass = -1, int channel = -1);
 	bool write(const float* mono, int frames);
 
 	//! Call even after write() fails. A nonempty filePath() then identifies a recovered prefix.

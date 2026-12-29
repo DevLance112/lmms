@@ -34,6 +34,9 @@
 #include "ConfigManager.h"
 #include "LmmsCommonMacros.h"
 #include "LmmsTypes.h"
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+#include "VocalMonitor.h"
+#endif
 
 namespace lmms
 {
@@ -91,6 +94,8 @@ AudioSdl::AudioSdl(bool& _success_ful, AudioEngine* _audioEngine)
 	SDL_Delay(50);
 
 #ifdef LMMS_HAVE_VOCAL_RECORDER
+	m_audioHandle = actual; // Check the obtained callback size before allowing monitoring.
+	m_playbackName = QString::fromStdString(playbackDevice);
 	// The Windows recorder owns a capture stream only for the duration of a take.
 	// Do not start a second, always-on microphone through pushInputFrames().
 	m_supportsCapture = true;
@@ -125,6 +130,13 @@ AudioSdl::AudioSdl(bool& _success_ful, AudioEngine* _audioEngine)
 
 AudioSdl::~AudioSdl()
 {
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	if (m_monitor)
+	{
+		m_monitor->m_lost.store(true);
+		stopVocalMonitor(*m_monitor);
+	}
+#endif
 	if (m_inputDevice != 0)
 		SDL_CloseAudioDevice(m_inputDevice);
 	if (m_outputDevice != 0)
@@ -132,6 +144,53 @@ AudioSdl::~AudioSdl()
 
 	SDL_Quit();
 }
+
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+bool AudioSdl::canMonitorVocals() const
+{
+	if (!isRunning() || !m_outputDevice || m_playbackFallback || m_playbackName.isEmpty()
+		|| m_playbackName.contains(QChar::Null) || channels() != 2 || m_audioHandle.channels != 2
+		|| m_audioHandle.format != AUDIO_F32SYS || !VocalMonitor::supported(m_audioHandle.samples, m_audioHandle.freq)
+		|| SDL_GetAudioDeviceStatus(m_outputDevice) != SDL_AUDIO_PLAYING) { return false; }
+	int matches = 0;
+	const auto count = SDL_GetNumAudioDevices(0);
+	for (int i = 0; i < count; ++i)
+	{
+		if (QString::fromUtf8(SDL_GetAudioDeviceName(i, 0)) == m_playbackName) { ++matches; }
+	}
+	return matches == 1;
+}
+
+bool AudioSdl::startVocalMonitor(VocalMonitor& monitor)
+{
+	if (m_monitor || monitor.m_owner || monitor.lostOutput() || !canMonitorVocals()) { return false; }
+	monitor.m_device = m_outputDevice;
+	SDL_AddEventWatch(VocalMonitor::watchOutput, &monitor);
+	if (monitor.lostOutput() || !canMonitorVocals())
+	{
+		SDL_DelEventWatch(VocalMonitor::watchOutput, &monitor);
+		return false;
+	}
+	// The GUI thread synchronizes attachment and detachment. Neither audio
+	// callback has to lock, allocate, or wait for the other one.
+	SDL_LockAudioDevice(m_outputDevice);
+	monitor.m_owner = this;
+	m_monitor = &monitor;
+	SDL_UnlockAudioDevice(m_outputDevice);
+	return true;
+}
+
+void AudioSdl::stopVocalMonitor(VocalMonitor& monitor)
+{
+	if (m_monitor != &monitor) { return; }
+	monitor.setEnabled(false);
+	SDL_LockAudioDevice(m_outputDevice);
+	m_monitor = nullptr;
+	monitor.m_owner = nullptr;
+	SDL_UnlockAudioDevice(m_outputDevice);
+	SDL_DelEventWatch(VocalMonitor::watchOutput, &monitor);
+}
+#endif
 
 
 
@@ -147,6 +206,10 @@ void AudioSdl::startProcessingImpl()
 
 void AudioSdl::stopProcessingImpl()
 {
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	// Never resume a live mic feed after an audio-device change or export.
+	if (m_monitor) { m_monitor->m_lost.store(true); }
+#endif
 	if( SDL_GetAudioDeviceStatus(m_outputDevice) == SDL_AUDIO_PLAYING )
 	{
 		if (m_inputDevice) { SDL_LockAudioDevice(m_inputDevice); }
@@ -180,6 +243,9 @@ void AudioSdl::sdlAudioCallback( Uint8 * _buf, int _len )
 
 	const auto frameCount = _len / sizeof(float) / channels();
 	audioEngine()->renderNextBuffer({reinterpret_cast<float*>(_buf), channels(), frameCount});
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	if (m_monitor) { m_monitor->mix(reinterpret_cast<float*>(_buf), frameCount, m_audioHandle.freq); }
+#endif
 }
 
 void AudioSdl::sdlInputAudioCallback(void* _udata, Uint8* _buf, int _len) noexcept LMMS_NONBLOCKING

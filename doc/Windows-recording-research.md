@@ -6,7 +6,7 @@ This is a research and test plan. **Reported** means someone observed a problem 
 
 ## What this fork covers
 
-Start with the [Windows recording guide](Windows-vocal-recording.md). All 14 CTest cases passed on Windows 11 x64, Release build with Qt 6.12.1 and SDL2 compatibility mode. These automated tests isolate the recorder from physical hardware. The [opt-in hardware check](../tests/VocalHardwareTest.cpp) ran separately on Windows WASAPI. Its USB microphone was physically muted. This allowed testing delivery and release, but left voice quality and acoustic timing unverified.
+Start with the [Windows recording guide](Windows-vocal-recording.md). All 15 CTest cases passed on Windows 11 x64, Release build with Qt 6.12.1 and SDL2 compatibility mode. These automated tests isolate the recorder from physical hardware. The [opt-in hardware check](../tests/VocalHardwareTest.cpp) ran separately on Windows WASAPI. Its USB microphone was physically muted. This allowed testing delivery and release, but left voice quality and acoustic timing unverified.
 
 | Items | Evidence in this branch | Next investigation |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Start with the [Windows recording guide](Windows-vocal-recording.md). All 14 CTe
 | 05 · Recovery | [Writer tests](../tests/VocalTakeWriterTest.cpp) recovered 53,255 synthetic frames after forced process termination. They also cover active-file refusal, torn headers, incomplete tails, failed writes and rename collisions. The dialog recovered a new clip without altering the partial file. Device loss was simulated. | Test real USB removal, sleep/resume, a full volume and power loss separately. A process kill cannot establish power-loss durability. |
 | 06 · Timing | The dialog recognized an 81 ms simulated delay, retained the prior value on cancellation or poor matches and removed its preview. Ten offline renders verified correction at two positions. Live frame counts yielded a clock estimate only. | Repeat the chirp trials and five-minute acoustic test unmuted. Verify a shared interface separately. |
 | 07–12 · Everyday use | [P1 results](#p1-results) cover channel selection, rates, retakes, keyboard operation, long takes and compatibility. | Finish the live and first-time user checks listed below. |
-| 13, 14 | Deferred features include monitoring, separate simultaneous inputs and repeated loop takes. | Establish a stable timing baseline first. |
+| 13, 14 | [P2 results](#p2-results) cover opt-in headphone monitoring, two isolated inputs on one interface, live waveforms and repeated loop takes. | Validate headphone sound and two physical sources on a shared interface. |
 
 ### Results for this Windows build
 
@@ -87,7 +87,7 @@ The automated Windows tests use synthetic inputs. The short hardware check used 
 | --- | --- | --- |
 | 07 · Channels | The physical endpoint reported one channel. In a short probe all 81,920 frames were saved at 48 kHz and none were rejected. The peak was about −135 dBFS and the app warned about silence. [Buffer tests](../tests/VocalBufferTest.cpp) cover mono, separate sides, inverted stereo and unsupported layouts. The [dialog test](../tests/VocalRecordingDialogTest.cpp) changed master volume while playing a different signal and checked every recorded sample. | Repeat with an audible voice and physical stereo/multichannel hardware. A Windows or SDL downmix before the exposed stream cannot be inspected here. |
 | 08 · Rates | SDL converted ten seconds of 1 kHz mono at 44.1, 48 and 96 kHz to recorder WAVs. The [export matrix](../tests/WindowsVocalExport.py) crosses all three file and export rates, then reopens with a different engine rate. It checks pitch, level, duration, channel equality, the gap between clips, source integrity and identical decoded exports after reopening. | Hardware clock and analog distortion checks require an unmuted source and hardware supporting each rate. The recording format remains fixed at 48 kHz. |
-| 09 · Transport | Takes start at the position when Start is pressed, even after moving the playhead in the setup dialog. Tests cover positions between beats, a retake earlier in the song, a start after the last clip, brief seek/loop/pause/tempo changes, and rejecting automated tempo and enabled loops before accompanied recording. | Recording across a variable tempo or recording multiple loop passes remains unsupported. |
+| 09 · Transport | With looping off, takes start at the position when Start is pressed, even after moving the playhead in the setup dialog. Tests cover positions between beats, a retake earlier in the song, a start after the last clip, brief seek/loop/pause/tempo changes and rejecting automated tempo. P2 adds steady-tempo loop recording. | Recording across a variable tempo remains unsupported. |
 | 10 · Visibility | The Song Editor distinguishes **Mic** and **Mic + song** from Piano Roll note capture. Tests at normal and 150% scale cover an unavailable saved mic, keyboard selection, Tab, Enter, Space, widget bounds, recording state and the resulting track. | Automated keyboard tests cannot establish whether a first-time singer finds everything independently. Try the short task below. |
 | 11 · Long takes | All three accelerated benchmarks completed, including waveform rendering, save/reopen and every decoded sample. Tests reject oversized or inconsistent headers and compare the compact waveform to the original at normal and deep zoom. | The measurements below are from one machine. A continuous ten-minute vocal session with a busy arrangement is a separate check. |
 | 12 · Existing projects | A baseline built at `1fe6e87` and the fork both played a factory drum and Triple Oscillator preset, then passed a moved project bundle check with the source removed. The standard Ubuntu build passed the eight non-recording tests. | These checks cover the bundled instruments and a small project set. They do not certify external VSTs or every historical project. |
@@ -129,6 +129,40 @@ For a first-use check, ask someone unfamiliar with the fork to open a disposable
 
 - **13. Monitoring and multiple inputs.** [#8027](https://github.com/LMMS/lmms/issues/8027) requests concurrent sources and mixer monitoring. Route two distinctive test signals through headphones. Verify isolated takes, explicit opt-in monitoring, no recording of the backing track and a measured monitoring delay. Keep dry recording independent of monitoring effects.
 - **14. Live waveforms and loop takes.** [#4531](https://github.com/LMMS/lmms/pull/4531) reported display corruption when resizing. Compare an elapsed timer and level meter with a throttled preview. Resize while recording ten loops. Require one recoverable take per pass, stable CPU usage, correct undo and no change in recorded frame counts.
+
+### P2 results
+
+**13 · Monitoring and inputs.** The Windows SDL recorder splits the two inputs of a stereo interface into independent mono WAVs on a shared clock. The [monitor](../include/VocalMonitor.h) takes a separate copy of accepted input frames and mixes them only into the final SDL output. Each session starts with monitoring off. It requires a named, available playback device. Split mode puts each source in a different ear. A 100 Hz low-cut filter affects only the monitor. Losing the output disables the feed. This approach leaves the project mixer and exports independent of the live mic. It covers the two-source experiment in [the upstream request](https://github.com/LMMS/lmms/issues/8027) without implementing arbitrary mixer effects, mixer-channel arming or synchronization between independent USB devices.
+
+- [Monitor tests](../tests/VocalMonitorTest.cpp) use separate 440 and 1297 Hz signals over a known backing, check the selected channels, gain, filter, mute, output loss and callback starvation, and verify that timing-only mode never changes the playback samples. [Buffer tests](../tests/VocalBufferTest.cpp) verify every recorded sample during monitor processing and a simulated monitor stall.
+- Synthetic impulses at 48 kHz, replayed at 44.1 kHz, measured **35.31, 53.67 and 127.10 ms** of software delay for playback buffers of 256, 1024 and 4096 frames. At 48 kHz playback those delays were 32, 48 and 112 ms. The tests also cover 88.2, 96, 176.4 and 192 kHz playback. These are simulated sample timelines. Windows buffering, converters and headphone hardware are outside this test.
+
+**14 · Waveforms and loop takes.** Each side publishes 20 ms peak bins. The dialog retains up to ten seconds, refreshes at most ten times per second and repaints from that snapshot on resize. A separate worker splits audio at cumulative rounded sample boundaries, including the tick-rounded correction only in the first file. Natural loop wraps still reset the playback engine. A manual seek or a change to the loop points ends the take. Manual Stop retains incomplete passes. Setting a pass count lets the callback stop at an exact frame even if the UI is busy.
+
+- The [dialog test](../tests/VocalRecordingDialogTest.cpp) records separate left and right signals at tick 307, 120 BPM, with 24 ticks per pass and a one-tick lead-in. It compares timer and meter alone against the live waveform, resizes repeatedly, checks both rendered rows, toggles monitoring and compares every dry sample. Ten passes yield **120,500 frames per channel** spread over 20 WAVs. Pass ten plays by default. All earlier passes are muted. Tests undo and redo every clip, preserve the files and reopen the project.
+- Fractional pass lengths, final partial passes, the file cap, invalid requests, a publication failure on one side and recovery of the partial file have separate tests. The session stops at ten minutes or 100 WAV files, matching the journal depth of one action per clip. This means at most 50 passes for two inputs. A long project can retain less earlier undo history.
+
+**Windows hardware results.** The opt-in test ran the real song transport with an empty arrangement at tick 307. A named mono USB microphone supplied 48 kHz audio. The named integrated output ran at 44.1 kHz. Both endpoints were muted. Timing-only mode processed the monitor feed but skipped adding it to output. Both trials completed ten 12,000-frame passes and one 6,976-frame partial pass. The 132 complete preview bins matched the decoded WAVs in each trial. Windows showed an active microphone session during capture and none for the test process after exit. Temporary recordings were removed.
+
+| Playback buffer | Received / written | Rejected | Monitor queue median / p95 | Live monitor gaps | Signal |
+| --- | --- | --- | --- | --- | --- |
+| 256 frames | 126,976 / 126,976 | 0 | 36.02 / 38.63 ms | 0 | Near −135 dBFS, exit 3 |
+| 1024 frames | 126,976 / 126,976 | 0 | 43.59 / 44.97 ms | 0 | Near −135 dBFS, exit 3 |
+
+These values sample the smoothed age of the oldest packet used in an output callback after 250 ms of warmup. They exclude acoustic and device delay. Early trials counted a gap at Stop on some runs. The monitor now starts with a three-packet reserve and the probe snapshots live counters before stopping input. Leaving the monitor running through WAV verification could count an underrun after the mic closed. The earlier runs cannot establish when those gaps occurred.
+
+**Resize cost.** The Windows offscreen dialog test measured total process CPU time from Start through adding the tracks. Meter and waveform runs both kept exactly 120,500 frames per channel. These are short stress runs with repeated window layout changes, not a sustained CPU budget for a full song.
+
+| Display scale | View | Resizes | Wall time | Process CPU time |
+| --- | --- | --- | --- | --- |
+| 100% | Meter | 81 | 2618 ms | 1078 ms |
+| 100% | Meter and waveform | 80 | 2772 ms | 1328 ms |
+| 150% | Meter | 78 | 2571 ms | 969 ms |
+| 150% | Meter and waveform | 81 | 2766 ms | 1172 ms |
+
+### Remaining live checks
+
+With headphones connected, select their exact name and verify that a single voice is centered and that disabling the monitor silences it. Test an actual interface with the mic on the left and a second source on the right. Run the [split test](Windows-vocal-recording.md#optional-hardware-checks), audition each track alone, then listen through ten loop passes with monitoring on and off. Check timing against an audible reference at the first and last boundaries. A muted mono device cannot establish acoustic delay, channel separation through a physical interface, sound quality or feedback behavior.
 
 ## Evidence to collect
 
