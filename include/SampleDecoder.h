@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "lmmsconfig.h"
 #include "SampleFrame.h"
 
 namespace lmms {
@@ -49,6 +50,10 @@ public:
 	};
 
 	static auto decode(const QString& audioFile) -> std::optional<Result>;
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	//! Decode only a finalized recorder WAV. Check the file and expected shape before allocating.
+	static auto decodeVocalTake(const QString& audioFile, int expectedFrames, int sampleRate) -> std::optional<Result>;
+#endif
 	static auto supportedAudioTypes() -> const std::vector<AudioType>&;
 };
 } // namespace lmms

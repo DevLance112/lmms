@@ -26,9 +26,11 @@
 
 #include <QFile>
 #include <QString>
+#include <QtEndian>
 #include <algorithm>
 #include <memory>
 #include <sndfile.h>
+#include <utility>
 
 #ifdef LMMS_HAVE_OGGVORBIS
 #include <vorbis/vorbisfile.h>
@@ -39,11 +41,13 @@
 #include "Engine.h"
 #include "LmmsTypes.h"
 
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+#include "VocalRecorder.h"
+#endif
+
 namespace lmms {
 
 namespace {
-
-using Decoder = std::optional<SampleDecoder::Result> (*)(const QString&);
 
 auto decodeSampleSF(const QString& audioFile) -> std::optional<SampleDecoder::Result>;
 auto decodeSampleDS(const QString& audioFile) -> std::optional<SampleDecoder::Result>;
@@ -51,48 +55,63 @@ auto decodeSampleDS(const QString& audioFile) -> std::optional<SampleDecoder::Re
 auto decodeSampleOggVorbis(const QString& audioFile) -> std::optional<SampleDecoder::Result>;
 #endif
 
-static constexpr std::array<Decoder, 3> decoders = {&decodeSampleSF,
+static constexpr std::array decoders = {&decodeSampleSF,
 #ifdef LMMS_HAVE_OGGVORBIS
 	&decodeSampleOggVorbis,
 #endif
 	&decodeSampleDS};
 
-auto decodeSampleSF(const QString& audioFile) -> std::optional<SampleDecoder::Result>
+// Use one decoded stereo buffer plus a small interleaved block, even for long mono takes.
+auto readSndFile(QFile& file, int expectedFrames = 0, int expectedRate = 0) -> std::optional<SampleDecoder::Result>
+try
 {
-	SNDFILE* sndFile = nullptr;
 	auto sfInfo = SF_INFO{};
-
-	// TODO: Remove use of QFile
-	auto file = QFile{audioFile};
-	if (!file.open(QIODevice::ReadOnly)) { return std::nullopt; }
-
-	sndFile = sf_open_fd(file.handle(), SFM_READ, &sfInfo, false);
-	if (!sndFile) { return std::nullopt; }
-
-	auto buf = std::vector<sample_t>(sfInfo.channels * sfInfo.frames);
-	sf_read_float(sndFile, buf.data(), buf.size());
-
-	sf_close(sndFile);
-	file.close();
-
-	auto result = std::vector<SampleFrame>(sfInfo.frames);
-	for (int i = 0; i < static_cast<int>(result.size()); ++i)
+	const std::unique_ptr<SNDFILE, decltype(&sf_close)> sndFile{
+		sf_open_fd(file.handle(), SFM_READ, &sfInfo, false), &sf_close};
+	if (!sndFile || sfInfo.frames <= 0 || sfInfo.channels <= 0 || sfInfo.samplerate <= 0) { return std::nullopt; }
+	if (expectedFrames && (sfInfo.frames != expectedFrames || sfInfo.samplerate != expectedRate
+		|| sfInfo.channels != 1
+		|| (sfInfo.format & (SF_FORMAT_TYPEMASK | SF_FORMAT_SUBMASK)) != (SF_FORMAT_WAV | SF_FORMAT_FLOAT)))
 	{
-		if (sfInfo.channels == 1)
-		{
-			// Upmix from mono to stereo
-			result[i] = {buf[i], buf[i]};
-		}
-		else if (sfInfo.channels > 1)
-		{
-			// TODO: Add support for higher number of channels (i.e., 5.1 channel systems)
-			// The current behavior assumes stereo in all cases excluding mono.
-			// This may not be the expected behavior, given some audio files with a higher number of channels.
-			result[i] = {buf[i * sfInfo.channels], buf[i * sfInfo.channels + 1]};
-		}
+		return std::nullopt;
 	}
 
-	return SampleDecoder::Result{std::move(result), static_cast<int>(sfInfo.samplerate)};
+	std::vector<SampleFrame> result;
+	if (std::cmp_greater(sfInfo.frames, result.max_size())) { return std::nullopt; }
+	const auto frames = static_cast<std::size_t>(sfInfo.frames);
+	const auto channels = static_cast<std::size_t>(sfInfo.channels);
+	const auto block = std::min(frames, std::max<std::size_t>(1, 8192 / channels));
+	std::vector<sample_t> interleaved(block * channels);
+	// A compressed file may legitimately claim more frames than bytes. Grow as
+	// frames arrive in that case, rather than trusting a huge count in a tiny file.
+	if (std::cmp_less_equal(frames, file.size())) { result.reserve(frames); }
+	for (std::size_t offset = 0; offset < frames;)
+	{
+		const auto count = std::min(block, frames - offset);
+		const auto read = sf_readf_float(sndFile.get(), interleaved.data(), static_cast<sf_count_t>(count));
+		if (expectedFrames && read != static_cast<sf_count_t>(count)) { return std::nullopt; }
+		if (read <= 0) { break; }
+		for (std::size_t i = 0; i < static_cast<std::size_t>(read); ++i)
+		{
+			// Duplicate mono or take the first stereo pair as before.
+			const auto* frame = interleaved.data() + i * channels;
+			result.emplace_back(frame[0], frame[channels == 1 ? 0 : 1]);
+		}
+		offset += static_cast<std::size_t>(read);
+	}
+	if (result.empty()) { return std::nullopt; }
+	return SampleDecoder::Result{std::move(result), sfInfo.samplerate};
+}
+catch (const std::bad_alloc&)
+{
+	return std::nullopt;
+}
+
+auto decodeSampleSF(const QString& audioFile) -> std::optional<SampleDecoder::Result>
+{
+	QFile file{audioFile};
+	if (!file.open(QIODevice::ReadOnly)) { return std::nullopt; }
+	return readSndFile(file);
 }
 
 auto decodeSampleDS(const QString& audioFile) -> std::optional<SampleDecoder::Result>
@@ -185,6 +204,35 @@ auto decodeSampleOggVorbis(const QString& audioFile) -> std::optional<SampleDeco
 }
 #endif // LMMS_HAVE_OGGVORBIS
 } // namespace
+
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+auto SampleDecoder::decodeVocalTake(const QString& audioFile, int expectedFrames, int sampleRate) -> std::optional<Result>
+{
+	if (sampleRate != VocalRecorder::SampleRate || expectedFrames <= 0
+		|| expectedFrames > VocalRecorder::MaxSeconds * VocalRecorder::SampleRate)
+	{
+		return std::nullopt;
+	}
+	// VocalTakeWriter's 58-byte mono float WAV. libsndfile can clamp a corrupt size
+	// field to EOF, so also require the finalized size fields on this same handle.
+	constexpr int headerBytes = 58;
+	const auto payload = static_cast<quint32>(expectedFrames) * 4;
+	QFile file{audioFile};
+	if (!file.open(QIODevice::ReadOnly | QIODevice::Unbuffered) || file.size() != headerBytes + payload)
+	{
+		return std::nullopt;
+	}
+	const auto header = file.read(headerBytes);
+	if (header.size() != headerBytes || qFromLittleEndian<quint32>(header.constData() + 4) != headerBytes + payload - 8
+		|| qFromLittleEndian<quint32>(header.constData() + 24) != static_cast<quint32>(sampleRate)
+		|| qFromLittleEndian<quint32>(header.constData() + 46) != static_cast<quint32>(expectedFrames)
+		|| qFromLittleEndian<quint32>(header.constData() + 54) != payload || !file.seek(0))
+	{
+		return std::nullopt;
+	}
+	return readSndFile(file, expectedFrames, sampleRate);
+}
+#endif
 
 auto SampleDecoder::supportedAudioTypes() -> const std::vector<AudioType>&
 {

@@ -26,6 +26,7 @@
 #define LMMS_SAMPLE_CACHE_H
 
 #include <filesystem>
+#include <utility>
 
 #include "FileResourceCache.h"
 #include "PathUtil.h"
@@ -37,19 +38,27 @@ namespace lmms {
 class SampleCache
 {
 public:
+	template<typename Factory>
+	auto fetchBuffer(const std::filesystem::path& path, Factory&& factory) -> std::shared_ptr<const SampleBuffer>
+	{
+		return m_buffers.fetch(path, std::forward<Factory>(factory));
+	}
+
 	auto fetchBuffer(const std::filesystem::path& path) -> std::shared_ptr<const SampleBuffer>
 	{
 		return m_buffers.fetch(path, [&path] {
-			auto buffer = SampleBuffer::fromFile(PathUtil::pathToQString(path));
-			return buffer ? std::make_shared<SampleBuffer>(std::move(*buffer)) : nullptr;
+			// fromFile already owns an immutable buffer. Moving its const
+			// contents here would copy every frame during project reload.
+			return SampleBuffer::fromFile(PathUtil::pathToQString(path));
 		});
 	}
 
-	auto fetchThumbnailCache(const std::filesystem::path& path) -> std::shared_ptr<const SampleThumbnailCache>
+	auto fetchThumbnailCache(const std::filesystem::path& path,
+		std::shared_ptr<const SampleBuffer> source = {}) -> std::shared_ptr<const SampleThumbnailCache>
 	{
-		return m_thumbnailCaches.fetch(path, [&path, this] {
-			auto buffer = fetchBuffer(path);
-			return buffer ? std::make_shared<SampleThumbnailCache>(*buffer) : nullptr;
+		return m_thumbnailCaches.fetch(path, [&path, &source, this] {
+			auto buffer = source ? source : fetchBuffer(path);
+			return buffer ? std::make_shared<SampleThumbnailCache>(std::move(buffer)) : nullptr;
 		});
 	}
 

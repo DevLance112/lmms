@@ -5,6 +5,9 @@
 
 #include "VocalTakeWriter.h"
 
+#include <QDataStream>
+#include <QImage>
+#include <QPainter>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -19,6 +22,8 @@
 #endif
 
 #include "SampleDecoder.h"
+#include "SampleThumbnailCache.h"
+#include "SampleThumbnailRenderer.h"
 
 using lmms::VocalTakeWriter;
 
@@ -56,6 +61,81 @@ class VocalTakeWriterTest : public QObject
 	Q_OBJECT
 
 private slots:
+	void sharedThumbnailLevels()
+	{
+		using namespace lmms;
+		for (int n : {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 18, 19, 20, 65, 4099})
+		{
+			std::vector<SampleFrame> signal;
+			for (int i = 0; i < n; ++i) { signal.emplace_back(syntheticFrame(i), syntheticFrame(i * 7)); }
+			auto source = std::make_shared<SampleBuffer>(std::move(signal), 48000);
+			std::weak_ptr<const SampleBuffer> weak = source;
+			const SampleThumbnailCache reference{*source};
+			const SampleThumbnailCache compact{source};
+			source.reset();
+			QVERIFY(!weak.expired());
+			QCOMPARE(compact.sampleCount(), f_cnt_t(n));
+			if (n == 0)
+			{
+				QVERIFY(!compact.nearestThumbnailForWidth(1));
+				continue;
+			}
+			const auto first = compact.nearestThumbnailForWidth(1);
+			for (int width : {1, n / 16, n / 4 - 1, n / 4, n / 4 + 1, n - 1, n})
+			{
+				if (width < 1 || width > n) { continue; }
+				const auto a = reference.nearestThumbnailForWidth(width);
+				const auto b = compact.nearestThumbnailForWidth(width);
+				QVERIFY(a && b);
+				QCOMPARE(b->size(), a->size());
+				for (f_cnt_t i = 0; i < b->size(); ++i)
+				{
+					QCOMPARE((*b)[i].min, (*a)[i].min);
+					QCOMPARE((*b)[i].max, (*a)[i].max);
+				}
+			}
+			QVERIFY(compact.nearestThumbnailForWidth(1) == first);
+			const auto full = compact.nearestThumbnailForWidth(n);
+			QCOMPARE(full->size(), f_cnt_t(n));
+			QVERIFY(compact.nearestThumbnailForWidth(n) == full);
+			if (n < 4) { continue; }
+			// Independently check the original bin formula, including uneven final windows.
+			const auto reduced = compact.nearestThumbnailForWidth(n / 4);
+			QCOMPARE(reduced->size(), f_cnt_t(n / 4));
+			for (int i = 0; i < n / 4; ++i)
+			{
+				SampleThumbnailCache::Thumbnail::Peak expected;
+				for (int j = i * n / (n / 4); j < (i + 1) * n / (n / 4); ++j) { expected += (*full)[j]; }
+				QCOMPARE((*reduced)[i].min, expected.min);
+				QCOMPARE((*reduced)[i].max, expected.max);
+			}
+		}
+	}
+
+	void sharedThumbnailPainting()
+	{
+		using namespace lmms;
+		std::vector<SampleFrame> signal;
+		for (int i = 0; i < 4099; ++i) { signal.emplace_back(syntheticFrame(i)); }
+		const auto source = std::make_shared<SampleBuffer>(std::move(signal), 48000);
+		const SampleThumbnailCache reference{*source};
+		const SampleThumbnailCache compact{source};
+		const auto render = [](const SampleThumbnailCache& cache, double start, double end, bool reversed) {
+			QImage image{256, 64, QImage::Format_RGB32};
+			image.fill(Qt::black);
+			QPainter painter{&image};
+			painter.setPen(Qt::white);
+			gui::SampleThumbnailRenderer::visualize(painter, {&cache, QRectF(image.rect()), start, end, 1.f, reversed});
+			painter.end();
+			return image;
+		};
+		for (bool reverse : {false, true})
+		{
+			QVERIFY(render(compact, 0., 1., reverse) == render(reference, 0., 1., reverse));
+			QVERIFY(render(compact, 0.25, 0.375, reverse) == render(reference, 0.25, 0.375, reverse));
+		}
+	}
+
 	void roundTrip()
 	{
 		QTemporaryDir temp;
@@ -101,6 +181,79 @@ private slots:
 			QVERIFY(!take.write(&sample, 1));
 		}
 		QCOMPARE(QDir(temp.path()).entryList({"*.wav"}, QDir::Files).size(), 3);
+	}
+
+	void boundedTakeImport()
+	{
+		QTemporaryDir temp;
+		QVERIFY(temp.isValid());
+		VocalTakeWriter writer;
+		QVERIFY(writer.open(temp.path(), 48000));
+		std::array<float, 8195> signal; // Cross the interleaved read buffer boundary.
+		for (int i = 0; i < int(signal.size()); ++i) { signal[i] = syntheticFrame(i); }
+		constexpr int frames = 8195;
+		QVERIFY(writer.write(signal.data(), frames));
+		QVERIFY(writer.finish());
+		const auto path = writer.filePath();
+		const auto result = lmms::SampleDecoder::decodeVocalTake(path, frames, 48000);
+		QVERIFY(result.has_value());
+		QCOMPARE(result->data.size(), signal.size());
+		for (std::size_t i = 0; i < signal.size(); ++i)
+		{
+			QCOMPARE(result->data[i].left(), signal[i]);
+			QCOMPARE(result->data[i].right(), signal[i]);
+		}
+
+		for (int count : {-1, 0, frames - 1, frames + 1, 600 * 48000 + 1, std::numeric_limits<int>::max()})
+		{
+			QVERIFY(!lmms::SampleDecoder::decodeVocalTake(path, count, 48000));
+		}
+		QVERIFY(!lmms::SampleDecoder::decodeVocalTake(path, frames, 44100));
+		QFile file{path};
+		QVERIFY(file.open(QIODevice::ReadOnly));
+		const auto original = file.readAll();
+		file.close();
+		for (int offset : {4, 24, 46, 54})
+		{
+			// A huge RIFF length, sample rate, fact count or data length in a small real file.
+			auto damaged = original;
+			damaged.replace(offset, 4, QByteArray(4, char(0xff)));
+			QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+			QCOMPARE(file.write(damaged), qint64(damaged.size()));
+			file.close();
+			QVERIFY(!lmms::SampleDecoder::decodeVocalTake(path, frames, 48000));
+		}
+	}
+
+	void ordinaryStereoImport()
+	{
+		// Other project samples retain the standard unbounded-by-duration decoder.
+		QTemporaryDir temp;
+		QVERIFY(temp.isValid());
+		QFile file{temp.filePath("stereo.wav")};
+		QVERIFY(file.open(QIODevice::WriteOnly));
+		constexpr int frames = 4099;
+		QDataStream stream{&file};
+		stream.setByteOrder(QDataStream::LittleEndian);
+		stream.writeRawData("RIFF", 4);
+		stream << quint32(36 + frames * 4);
+		stream.writeRawData("WAVEfmt ", 8);
+		stream << quint32(16) << quint16(1) << quint16(2) << quint32(44100) << quint32(176400)
+			<< quint16(4) << quint16(16);
+		stream.writeRawData("data", 4);
+		stream << quint32(frames * 4);
+		for (int i = 0; i < frames; ++i) { stream << qint16(i) << qint16(-i); }
+		QVERIFY(stream.status() == QDataStream::Ok);
+		file.close();
+		const auto result = lmms::SampleDecoder::decode(file.fileName());
+		QVERIFY(result.has_value());
+		QCOMPARE(result->sampleRate, 44100);
+		QCOMPARE(result->data.size(), std::size_t{frames});
+		for (int i = 0; i < frames; ++i)
+		{
+			QCOMPARE(result->data[i].left(), i / 32768.f);
+			QCOMPARE(result->data[i].right(), -i / 32768.f);
+		}
 	}
 
 #ifdef Q_OS_WIN

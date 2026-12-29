@@ -6,7 +6,7 @@ This is a research and test plan. **Reported** means someone observed a problem 
 
 ## What this fork covers
 
-Start with the [Windows recording guide](Windows-vocal-recording.md). All 12 CTest suites passed on Windows 11 x64, Release build with Qt 6.12.1 and SDL2 compatibility mode. These automated tests isolate the recorder from physical hardware. The [opt-in hardware check](../tests/VocalHardwareTest.cpp) ran separately on Windows WASAPI. Its USB microphone was physically muted. This allowed testing delivery and release, but left voice quality and acoustic timing unverified.
+Start with the [Windows recording guide](Windows-vocal-recording.md). All 14 CTest cases passed on Windows 11 x64, Release build with Qt 6.12.1 and SDL2 compatibility mode. These automated tests isolate the recorder from physical hardware. The [opt-in hardware check](../tests/VocalHardwareTest.cpp) ran separately on Windows WASAPI. Its USB microphone was physically muted. This allowed testing delivery and release, but left voice quality and acoustic timing unverified.
 
 | Items | Evidence in this branch | Next investigation |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Start with the [Windows recording guide](Windows-vocal-recording.md). All 12 CTe
 | 04 · Persistence | Two overlapping takes made before and after first save survived undo/redo, MMP and MMPZ Save As. Every decoded sample matched after both source WAVs were deleted and the bundled folder moved to a Unicode path. Missing sources leave the song unchanged. | Repeat with a separate Windows profile or machine. |
 | 05 · Recovery | [Writer tests](../tests/VocalTakeWriterTest.cpp) recovered 53,255 synthetic frames after forced process termination. They also cover active-file refusal, torn headers, incomplete tails, failed writes and rename collisions. The dialog recovered a new clip without altering the partial file. Device loss was simulated. | Test real USB removal, sleep/resume, a full volume and power loss separately. A process kill cannot establish power-loss durability. |
 | 06 · Timing | The dialog recognized an 81 ms simulated delay, retained the prior value on cancellation or poor matches and removed its preview. Ten offline renders verified correction at two positions. Live frame counts yielded a clock estimate only. | Repeat the chirp trials and five-minute acoustic test unmuted. Verify a shared interface separately. |
-| 11, 12 | A take is limited to ten minutes and is added to the project after Stop. | Profile the full ten minutes and render representative projects before and after the change. |
+| 07–12 · Everyday use | [P1 results](#p1-results) cover channel selection, rates, retakes, keyboard operation, long takes and compatibility. | Finish the live and first-time user checks listed below. |
 | 13, 14 | Deferred features include monitoring, separate simultaneous inputs and repeated loop takes. | Establish a stable timing baseline first. |
 
 ### Results for this Windows build
@@ -78,6 +78,43 @@ Start with the [Windows recording guide](Windows-vocal-recording.md). All 12 CTe
 - **Pass** — After calibration, target median absolute offset at most 10 ms, run-to-run spread at most one playback block, and drift at most 10 ms per five minutes. Preserve first and last markers. Check [tick rounding](https://github.com/LMMS/lmms/blob/1fe6e87832bfc8fd207c6442345515dd048bb7ca/src/core/SampleClip.cpp#L255-L290) separately. A constant offset may need compensation. A growing error calls for clock or rate investigation.
 
 ## P1 — Verify everyday use
+
+### P1 results
+
+The automated Windows tests use synthetic inputs. The short hardware check used a real USB microphone through SDL/WASAPI. Windows reported the physical mute was on. The test did not change Windows volume or mute settings.
+
+| Item | What passed | What remains |
+| --- | --- | --- |
+| 07 · Channels | The physical endpoint reported one channel. In a short probe all 81,920 frames were saved at 48 kHz and none were rejected. The peak was about −135 dBFS and the app warned about silence. [Buffer tests](../tests/VocalBufferTest.cpp) cover mono, separate sides, inverted stereo and unsupported layouts. The [dialog test](../tests/VocalRecordingDialogTest.cpp) changed master volume while playing a different signal and checked every recorded sample. | Repeat with an audible voice and physical stereo/multichannel hardware. A Windows or SDL downmix before the exposed stream cannot be inspected here. |
+| 08 · Rates | SDL converted ten seconds of 1 kHz mono at 44.1, 48 and 96 kHz to recorder WAVs. The [export matrix](../tests/WindowsVocalExport.py) crosses all three file and export rates, then reopens with a different engine rate. It checks pitch, level, duration, channel equality, the gap between clips, source integrity and identical decoded exports after reopening. | Hardware clock and analog distortion checks require an unmuted source and hardware supporting each rate. The recording format remains fixed at 48 kHz. |
+| 09 · Transport | Takes start at the position when Start is pressed, even after moving the playhead in the setup dialog. Tests cover positions between beats, a retake earlier in the song, a start after the last clip, brief seek/loop/pause/tempo changes, and rejecting automated tempo and enabled loops before accompanied recording. | Recording across a variable tempo or recording multiple loop passes remains unsupported. |
+| 10 · Visibility | The Song Editor distinguishes **Mic** and **Mic + song** from Piano Roll note capture. Tests at normal and 150% scale cover an unavailable saved mic, keyboard selection, Tab, Enter, Space, widget bounds, recording state and the resulting track. | Automated keyboard tests cannot establish whether a first-time singer finds everything independently. Try the short task below. |
+| 11 · Long takes | All three accelerated benchmarks completed, including waveform rendering, save/reopen and every decoded sample. Tests reject oversized or inconsistent headers and compare the compact waveform to the original at normal and deep zoom. | The measurements below are from one machine. A continuous ten-minute vocal session with a busy arrangement is a separate check. |
+| 12 · Existing projects | A baseline built at `1fe6e87` and the fork both played a factory drum and Triple Oscillator preset, then passed a moved project bundle check with the source removed. The standard Ubuntu build passed the eight non-recording tests. | These checks cover the bundled instruments and a small project set. They do not certify external VSTs or every historical project. |
+
+### Long-take measurements
+
+The [benchmark](../tests/VocalLongTakeTest.cpp) runs each length in a fresh process. It sends numbered 512-frame stereo packets through the real callback and file worker as fast as the buffer allows. It saves a mono float WAV, creates the track, draws its waveform 60 times at 1280 × 96, saves an MMPZ file and checks the reopened take frame by frame. CPU cost is process CPU time through Stop divided by simulated audio duration, expressed as a fraction of one core. This is an accelerated workload, so the percentages do not represent a real-time system CPU reading.
+
+| Audio length | WAV bytes | Capture working set | CPU cost | Stop through import | Reload | Mean draw | Peak working set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 s | 5,760,058 | 35.9 MiB | 0.156% | 67.2 ms | 21.1 ms | 0.95 ms | 52.5 MiB |
+| 3 min | 34,560,058 | 36.0 MiB | 0.234% | 112.4 ms | 86.6 ms | 1.05 ms | 125.8 MiB |
+| 10 min | 115,200,058 | 36.0 MiB | 0.206% | 243.7 ms | 225.2 ms | 0.81 ms | 330.9 MiB |
+
+At ten minutes the writer stopped at frame 28,800,000 and the last marker survived. The first run with eager waveform generation peaked at 550.4 MiB. File-backed samples now share their source buffer and build full-resolution peaks only on deep zoom. That level can add 219.7 MiB for a ten-minute take. These figures are observations from the test computer, not guaranteed budgets for a loaded session.
+
+### Compatibility and first use
+
+The [playback test](../tests/VocalPlaybackTest.cpp) used the original factory drum and AnalogBell preset without microphone capture. Both builds reported sample and instrument peaks of 0.904809 and 0.594813. The non-Windows compatibility build used Ubuntu 24.04 x86-64, GCC 13.3, Qt 6.4.2, SDL 2.30 and PortAudio enabled, VST disabled and Release flags `-O0 -DNDEBUG`. It compiled without the Windows recording sources and ran with offscreen Qt and dummy audio.
+
+The portable Windows executable passed all 18 rate checks. Across 36 ten-second clips the maximum duration error was 0.046 ms and the 1 kHz tones were within 0.001 Hz. The exported left and right samples matched exactly. No signal appeared in the silent control regions. Reopening at a different engine rate produced identical decoded exports for each source/output pair.
+
+The baseline and fork each rendered an ordinary sample project and the factory `editing_note_volumes.mmp` tutorial three times at 44.1 kHz. The sample renders matched exactly. The MIDI tutorial had 680,192 frames per render, with the first and last audible frames at 260 and 626,619 using a 0.002 threshold. An initial strict peak comparison failed even between baseline runs. The oscillator output varied slightly between runs of both builds. The final timing and waveform comparison retained the exact start and end requirement and measured correlation above 0.9999 against the first baseline run.
+
+For a first-use check, ask someone unfamiliar with the fork to open a disposable song, record one spoken line over the arrangement, locate and replay it, then repeat with the saved input disconnected. Observe whether they distinguish the microphone from MIDI, recognize the recording state and recover from a missing input without coaching. Do not retain a participant's recording without permission.
+
+### Original P1 experiments
 
 | Item and evidence | Experiment | Pass condition |
 | --- | --- | --- |

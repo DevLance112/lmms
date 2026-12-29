@@ -60,6 +60,7 @@
 #include "TimeLineWidget.h"
 #include "TrackView.h"
 #ifdef LMMS_HAVE_VOCAL_RECORDER
+#include <QToolButton>
 #include "VocalRecordingDialog.h"
 #endif
 
@@ -934,9 +935,24 @@ SongEditorWindow::SongEditorWindow(Song* song) :
 	m_playAction->setToolTip(tr("Play song (Space)"));
 #ifdef LMMS_HAVE_VOCAL_RECORDER
 	m_recordAction->setText(tr("Record vocals"));
-	m_recordAction->setToolTip(tr("Record vocals on a new sample track"));
+	m_recordAction->setIconText(tr("Mic"));
+	m_recordAction->setToolTip(tr("Record the microphone alone on a new sample track (Ctrl+Alt+R)"));
+	m_recordAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_R));
 	m_recordAccompanyAction->setText(tr("Record vocals with song"));
-	m_recordAccompanyAction->setToolTip(tr("Record vocals while playing the song from the playhead"));
+	m_recordAccompanyAction->setIconText(tr("Mic + song"));
+	m_recordAccompanyAction->setToolTip(tr("Record the microphone while playing the song from the playhead (Ctrl+Shift+R)"));
+	m_recordAccompanyAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R));
+	for (auto action : {m_recordAction, m_recordAccompanyAction})
+	{
+		action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+		addAction(action);
+		if (auto button = qobject_cast<QToolButton*>(m_toolBar->widgetForAction(action)))
+		{
+			button->setAccessibleName(action->text());
+			button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+			button->setFocusPolicy(Qt::StrongFocus);
+		}
+	}
 #else
 	m_recordAction->setToolTip(tr("Record samples from Audio-device"));
 	m_recordAccompanyAction->setToolTip(tr("Record samples from Audio-device while playing song or pattern track"));

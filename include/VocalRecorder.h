@@ -31,6 +31,7 @@ public:
 		quint64 receivedFrames = 0;
 		quint64 acceptedFrames = 0;
 		quint64 rejectedFrames = 0;
+		QString channelWarning; // Advice for a new take. The recorded gain is never changed automatically.
 	};
 
 	static constexpr int SampleRate = 48000;
@@ -47,23 +48,29 @@ public:
 	bool start(const QString& device, Input input, const QString& directory);
 	Result stop();
 	bool interrupted() const;
+	int inputChannels() const { return m_started ? static_cast<int>(m_channels.load()) : 0; }
+	QString channelWarning() const;
 	int frames() const { return m_frames.load(); }
 	float takePeak() { return m_peak.exchange(0.f); }
 
 private:
 	friend class VocalRecorderTest;
 	friend class VocalBufferTest;
+	friend class VocalLongTakeTest;
 	explicit VocalRecorder(std::size_t frameLimit) : m_frameLimit(frameLimit) {}
 	enum class CaptureEnd { None, Overrun, Malformed, Limit };
+	enum class ChannelIssue { None, LeftOnly, RightOnly, Cancellation };
 	static_assert(std::atomic<CaptureEnd>::is_always_lock_free && std::atomic<bool>::is_always_lock_free
 		&& std::atomic<std::size_t>::is_always_lock_free);
 
 	static void SDLCALL capture(void* user, Uint8* bytes, int length) noexcept;
 	static int SDLCALL watchDevice(void* user, SDL_Event* event) noexcept;
 	static QString validateDevice(const QString& name, const QStringList& inputs);
+	static QString validateFormat(const SDL_AudioSpec& spec, Input input);
 	void writeTake(QString directory, Input input, std::promise<bool> ready);
 
-	// Interleaved float stereo. One callback producer, one file consumer.
+	// Mono or interleaved stereo. The format is fixed before unpausing capture.
+	std::atomic<std::size_t> m_channels{2};
 	LocklessRingBuffer<float> m_audio{1 << 19};
 	LocklessRingBufferReader<float> m_reader{m_audio};
 	const std::size_t m_frameLimit = SampleRate * MaxSeconds;
@@ -77,6 +84,7 @@ private:
 	bool m_finalized = false;
 	std::atomic<bool> m_stopped{false};
 	std::atomic<bool> m_finished{false};
+	std::atomic<ChannelIssue> m_channelIssue{ChannelIssue::None};
 	std::atomic<int> m_frames{0};
 	std::atomic<float> m_peak{0};
 	std::thread m_worker;

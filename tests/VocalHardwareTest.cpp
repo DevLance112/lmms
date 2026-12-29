@@ -44,6 +44,7 @@ bool runTrial(const QString& mic, const QString& directory, int tick, int repeat
 		qWarning() << recorder.stop().error;
 		return false;
 	}
+	qInfo() << "input_channels" << recorder.inputChannels() << "wav_rate" << VocalRecorder::SampleRate;
 	QElapsedTimer timer;
 	timer.start();
 	song->playSong();

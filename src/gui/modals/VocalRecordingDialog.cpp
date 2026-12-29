@@ -16,20 +16,24 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScopedValueRollback>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTimer>
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 #include "AudioSdl.h"
 #include "ConfigManager.h"
+#include "GuiApplication.h"
 #include "SampleCache.h"
 #include "SampleClip.h"
 #include "SampleDecoder.h"
 #include "SamplePlayHandle.h"
 #include "Song.h"
+#include "TextFloat.h"
 #include "VocalRecorder.h"
 #include "VocalTakeWriter.h"
 #include "VocalTiming.h"
@@ -126,11 +130,26 @@ SampleClip* addVocalTake(const QString& path, int frames, TimePos position, int 
 	// audio engine's model lock. Reject a source changed or removed during import.
 	const auto file = PathUtil::stringToPath(path);
 	auto& cache = SampleCache::instance();
-	const auto buffer = cache.fetchBuffer(file);
-	if (!buffer || buffer->audioFile().isEmpty() || buffer->size() != static_cast<std::size_t>(frames)
-		|| buffer->sampleRate() != VocalRecorder::SampleRate) { return nullptr; }
-	const auto thumbnail = cache.fetchThumbnailCache(file);
-	if (!thumbnail || cache.fetchBuffer(file) != buffer) { return nullptr; }
+	const auto decode = [&]() -> std::shared_ptr<const SampleBuffer> {
+		auto data = SampleDecoder::decodeVocalTake(path, frames, VocalRecorder::SampleRate);
+		if (!data) { return {}; }
+		return std::make_shared<SampleBuffer>(std::move(data->data), data->sampleRate, PathUtil::toShortestRelative(path));
+	};
+	std::shared_ptr<const SampleBuffer> buffer;
+	std::shared_ptr<const SampleThumbnailCache> thumbnail;
+	try
+	{
+		buffer = cache.fetchBuffer(file, decode);
+		if (!buffer || buffer->audioFile().isEmpty() || buffer->size() != static_cast<std::size_t>(frames)
+			|| buffer->sampleRate() != VocalRecorder::SampleRate) { return nullptr; }
+		thumbnail = cache.fetchThumbnailCache(file, buffer);
+		if (!thumbnail || cache.fetchBuffer(file, decode) != buffer) { return nullptr; }
+	}
+	catch (const std::bad_alloc&)
+	{
+		// The finalized WAV is still usable. The caller displays its path.
+		return nullptr;
+	}
 
 	auto song = Engine::getSong();
 	const auto guard = Engine::audioEngine()->requestChangesGuard();
@@ -173,25 +192,38 @@ void recordVocals(QWidget* parent, bool playSong)
 		warn(tr("Stop playback or finish exporting before recording."));
 		return;
 	}
-	const auto& timeline = song->getTimeline(Song::PlayMode::Song);
-	if (playSong && timeline.loopEnabled())
+	auto& timeline = song->getTimeline(Song::PlayMode::Song);
+	const auto transportProblem = [&]() -> QString {
+		if (playSong && timeline.loopEnabled())
+		{
+			return tr("Turn off loop points before recording with the song.");
+		}
+		if (playSong && song->tempoModel().isAutomatedOrControlled())
+		{
+			return tr("Recording with the song needs a steady tempo. Disable tempo automation or its controller, "
+				"or use Record vocals without playback.");
+		}
+		return {};
+	};
+	if (const auto problem = transportProblem(); !problem.isEmpty())
 	{
-		warn(tr("Turn off loop points before recording with the song."));
+		warn(problem);
 		return;
 	}
 
-	const auto position = timeline.pos();
+	TimePos position;
 	auto config = ConfigManager::inst();
 	const QDir base = song->projectFileName().isEmpty() ? QDir(config->userSamplesDir())
 		: QFileInfo(song->projectFileName()).absoluteDir();
 	auto directory = base.absoluteFilePath("Recordings");
 
-	// Modal while capturing: no project edits, seek, device changes or export
-	// can race with the take. Closing or pressing Escape also finishes the take.
+	// A modal dialog blocks editor input. Transport signals can still arrive
+	// from controllers and queued commands while the dialog is open.
 	QDialog dialog{parent};
 	dialog.setWindowTitle(title);
-	dialog.setMinimumWidth(420);
+	dialog.setMinimumWidth(460);
 	auto form = new QFormLayout(&dialog);
+	form->setRowWrapPolicy(QFormLayout::WrapLongRows);
 	auto devices = new QComboBox(&dialog);
 	devices->setObjectName("vocalInput");
 	devices->addItem(tr("Windows default input"), QString{});
@@ -211,16 +243,25 @@ void recordVocals(QWidget* parent, bool playSong)
 		selected = devices->count() - 1;
 	}
 	devices->setCurrentIndex(selected);
-	form->addRow(tr("Microphone"), devices);
+	devices->setAccessibleName(tr("Microphone"));
+	devices->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	devices->setMinimumContentsLength(24);
+	devices->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	form->addRow(tr("&Microphone"), devices);
 
 	auto channels = new QComboBox(&dialog);
+	channels->setObjectName("vocalChannel");
+	channels->setAccessibleName(tr("Input channel"));
+	channels->setToolTip(tr("Mono mix keeps a mono mic at full level and averages stereo input. "
+		"Left only and Right only isolate one channel at full level."));
 	using Input = VocalRecorder::Input;
 	channels->addItem(tr("Mono mix"), static_cast<int>(Input::Mix));
 	channels->addItem(tr("Left only"), static_cast<int>(Input::Left));
 	channels->addItem(tr("Right only"), static_cast<int>(Input::Right));
-	form->addRow(tr("Input channel"), channels);
+	form->addRow(tr("&Input channel"), channels);
 
 	auto compensation = new QSpinBox(&dialog);
+	compensation->setAccessibleName(tr("Latency correction"));
 	compensation->setRange(0, 1000);
 	compensation->setSuffix(tr(" ms"));
 	compensation->setToolTip(tr("Advance a late vocal by trimming its start to the nearest song tick. The WAV is unchanged."));
@@ -243,7 +284,6 @@ void recordVocals(QWidget* parent, bool playSong)
 			&& config->value("vocalrecorder", "input") == devices->currentData().toString()
 			&& config->value("vocalrecorder", "output") == output;
 		compensation->setValue(match ? config->value("vocalrecorder", "latencyMs", "0").toInt() : 0);
-		measure->setEnabled(sdl && !sdl->usedPlaybackFallback() && (!missing || devices->currentIndex() != selected));
 	};
 	restoreDelay();
 	QObject::connect(devices, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, restoreDelay);
@@ -268,11 +308,13 @@ void recordVocals(QWidget* parent, bool playSong)
 		location->setText(QDir::toNativeSeparators(directory));
 	});
 
-	auto status = new QLabel(tr("A new track will start at the playhead. Use headphones to avoid bleed.\n"
-		"48 kHz mono  ·  10 minutes per take  ·  No mic monitoring"), &dialog);
+	auto status = new QLabel(&dialog);
+	status->setObjectName("vocalStatus");
+	status->setTextFormat(Qt::PlainText);
 	status->setWordWrap(true);
 	form->addRow(status);
 	auto meter = new QProgressBar(&dialog);
+	meter->setAccessibleName(tr("Microphone input level"));
 	meter->setRange(0, 60);
 	meter->setValue(0);
 	meter->setFormat(tr("Microphone off"));
@@ -284,19 +326,38 @@ void recordVocals(QWidget* parent, bool playSong)
 	action->setObjectName("recordVocalTake");
 	action->setDefault(true);
 	form->addRow(buttons);
-	if (!sdl)
-	{
-		status->setText(tr("To record, select SDL in Edit > Settings > Audio and restart LMMS. You can still recover a take."));
-		action->setEnabled(false);
-		devices->setEnabled(false);
-		channels->setEnabled(false);
-	}
-	else if (missing)
-	{
-		action->setEnabled(false);
-		QObject::connect(devices, qOverload<int>(&QComboBox::currentIndexChanged), action,
-			[action, selected](int index) { action->setEnabled(index != selected); });
-	}
+	const auto updateInput = [&] {
+		const bool absent = missing && devices->currentIndex() == selected;
+		const bool available = sdl && count != 0 && !absent;
+		action->setEnabled(available);
+		channels->setEnabled(available);
+		measure->setEnabled(available && !sdl->usedPlaybackFallback());
+		if (!sdl)
+		{
+			status->setText(tr("To record, select SDL in Edit > Settings > Audio and restart LMMS. You can still recover a take."));
+		}
+		else if (count == 0)
+		{
+			status->setText(tr("No microphone detected. Connect one, check Windows microphone permissions, then reopen this dialog."));
+		}
+		else if (absent)
+		{
+			status->setText(tr("Your saved microphone is unavailable. Select another input or reconnect it and reopen this dialog."));
+		}
+		else
+		{
+			status->setText(playSong
+				? tr("Sing along from the playhead. Only the microphone goes on the new track. Use headphones to prevent bleed.")
+				: tr("Record just your microphone on a new track at the playhead. The song will stay stopped."));
+			status->setText(status->text() + tr("\n48 kHz mono  ·  10 minutes per take  ·  No mic monitoring"));
+		}
+	};
+	devices->setEnabled(sdl && count != 0);
+	QObject::connect(devices, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, updateInput);
+	updateInput();
+	QWidget::setTabOrder(devices, channels);
+	QWidget::setTabOrder(channels, playSong ? static_cast<QWidget*>(compensation) : static_cast<QWidget*>(browse));
+	if (devices->isEnabled()) { devices->setFocus(Qt::TabFocusReason); }
 
 	VocalRecorder recorder;
 	bool active = false;
@@ -305,7 +366,29 @@ void recordVocals(QWidget* parent, bool playSong)
 	QString interruption;
 	QTimer timer;
 	QElapsedTimer progress;
+	auto stopShortcut = new QShortcut(QKeySequence(Qt::Key_Space), &dialog);
+	stopShortcut->setAutoRepeat(false);
+	stopShortcut->setEnabled(false);
+	QObject::connect(stopShortcut, &QShortcut::activated, &dialog, &QDialog::accept);
 	int previousFrames = 0;
+	bpm_t initialTempo = 0;
+	// Latch even a short-lived jump or pause. Finish on the GUI timer rather
+	// than reentering Song::stop while a transport change is still underway.
+	QObject::connect(&timeline, &Timeline::positionJumped, &dialog, [&] {
+		if (timer.isActive()) { interruption = tr("Recording stopped because the playhead moved."); }
+	});
+	QObject::connect(&timeline, &Timeline::loopEnabledChanged, &dialog, [&](bool enabled) {
+		if (timer.isActive() && playSong && enabled) { interruption = tr("Recording stopped because looping was enabled."); }
+	});
+	QObject::connect(song, &Song::tempoChanged, &dialog, [&](bpm_t tempo) {
+		if (timer.isActive() && tempo != initialTempo) { interruption = tr("Recording stopped because the tempo changed."); }
+	});
+	QObject::connect(song, &Song::playbackStateChanged, &dialog, [&] {
+		if (timer.isActive() && (!playSong || !song->isPlaying() || song->playMode() != Song::PlayMode::Song))
+		{
+			interruption = tr("Recording stopped because the playback state changed.");
+		}
+	});
 	QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 	QObject::connect(song, &Song::aboutToClearProject, &dialog, [&] {
 		projectChanged = true;
@@ -323,13 +406,14 @@ void recordVocals(QWidget* parent, bool playSong)
 	QObject::connect(recover, &QPushButton::clicked, &dialog, [&] {
 		const auto source = QFileDialog::getOpenFileName(&dialog, tr("Recover interrupted vocal"), directory,
 			tr("Interrupted vocal takes (Vocal-*.part)"));
-		if (source.isEmpty() || projectChanged || song->isExporting()) { return; }
+		if (source.isEmpty() || projectChanged || !song->isStopped() || song->isExporting()) { return; }
+		const auto recoveryPosition = timeline.pos();
 		int frames = 0;
 		QString error;
 		const auto path = VocalTakeWriter::recover(source, error, &frames);
 		if (path.isEmpty()) { QMessageBox::warning(&dialog, title, error); return; }
 		dialog.accept();
-		if (!addVocalTake(path, frames, position, 0))
+		if (projectChanged || !song->isStopped() || !addVocalTake(path, frames, recoveryPosition, 0))
 		{
 			warn(tr("A WAV was recovered but could not be added to the song.\n%1").arg(QDir::toNativeSeparators(path)));
 		}
@@ -341,7 +425,17 @@ void recordVocals(QWidget* parent, bool playSong)
 	});
 	QObject::connect(action, &QPushButton::clicked, &dialog, [&] {
 		if (active) { dialog.accept(); return; }
-		if (projectChanged || !song->isStopped() || song->isExporting()) { dialog.reject(); return; }
+		if (projectChanged || !song->isStopped() || song->isExporting() || song->isLoadingProject()) { dialog.reject(); return; }
+		if (const auto problem = transportProblem(); !problem.isEmpty())
+		{
+			dialog.reject();
+			warn(problem);
+			return;
+		}
+		// The playhead may have moved since opening the dialog. Anchor each
+		// take exactly once, including retakes and starts after the last clip.
+		position = timeline.pos();
+		initialTempo = song->getTempo();
 		if (!recorder.start(devices->currentData().toString(), static_cast<Input>(channels->currentData().toInt()), directory))
 		{
 			dialog.reject();
@@ -350,7 +444,12 @@ void recordVocals(QWidget* parent, bool playSong)
 		}
 		active = true;
 		config->setValue("audiosdl", "inputdevice", devices->currentData().toString());
-		if (playSong) { song->playSong(); }
+		if (playSong)
+		{
+			// KeepPosition may have left a partial tick from previous playback.
+			if (timeline.frameOffset() != 0) { timeline.setTicks(position.getTicks(), false); }
+			song->playSong();
+		}
 		devices->setEnabled(false);
 		channels->setEnabled(false);
 		browse->setEnabled(false);
@@ -360,6 +459,8 @@ void recordVocals(QWidget* parent, bool playSong)
 		buttons->button(QDialogButtonBox::Cancel)->hide();
 		action->setText(tr("Stop and keep take"));
 		action->setFocus();
+		stopShortcut->setEnabled(true);
+		dialog.setWindowTitle(tr("Recording • %1").arg(title));
 		status->setText(tr("Recording…"));
 		progress.start();
 		timer.start(50);
@@ -383,7 +484,12 @@ void recordVocals(QWidget* parent, bool playSong)
 			.arg(seconds / 60, 2, 10, QChar('0')).arg(seconds % 60, 2, 10, QChar('0')));
 		const auto peak = recorder.takePeak();
 		signalSeen = signalSeen || peak > VocalRecorder::QuietPeak;
-		if (!signalSeen && seconds >= 1)
+		const auto channelWarning = recorder.channelWarning();
+		if (seconds >= 1 && !channelWarning.isEmpty())
+		{
+			status->setText(tr("Recording • %1 s\n%2").arg(seconds).arg(channelWarning));
+		}
+		else if (!signalSeen && seconds >= 1)
 		{
 			status->setText(tr("Recording • No audible input for %1 s. Check the microphone mute button and input channel.")
 				.arg(seconds));
@@ -407,16 +513,23 @@ void recordVocals(QWidget* parent, bool playSong)
 			config->setValue("vocalrecorder", "input", devices->currentData().toString());
 			config->setValue("vocalrecorder", "output", output);
 		}
-		if (projectChanged || song->isExporting() || song->isLoadingProject()
-			|| !addVocalTake(result.path, result.frames, position, ms))
+		const bool canImport = !projectChanged && song->isStopped() && !song->isExporting() && !song->isLoadingProject();
+		auto clip = canImport ? addVocalTake(result.path, result.frames, position, ms) : nullptr;
+		if (!clip)
 		{
 			interruption += tr("\nThe take could not be added to this project.");
 		}
+		else if (!result.channelWarning.isEmpty()) { interruption += "\n" + result.channelWarning; }
 		else if (result.peak <= VocalRecorder::QuietPeak)
 		{
 			interruption += tr("\nThe take is nearly silent. Check your input channel, mute switch and Windows microphone permissions.");
 		}
 		if (!interruption.isEmpty()) { interruption += tr("\nWAV saved to %1").arg(QDir::toNativeSeparators(result.path)); }
+		else if (getGUI())
+		{
+			TextFloat::displayMessage(tr("Microphone off • Take saved"),
+				tr("Find %1 at the bottom of the Song Editor.").arg(clip->getTrack()->name()), QPixmap{}, 4000);
+		}
 	}
 	if (!interruption.isEmpty()) { warn(interruption.trimmed()); }
 }

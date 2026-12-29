@@ -25,26 +25,77 @@
 
 #include "SampleThumbnailCache.h"
 
-namespace {
-constexpr auto AggregationPerZoomStep = 4;
-} // namespace
+#include <new>
+#include <utility>
 
 namespace lmms {
+namespace {
+
+constexpr auto AggregationPerZoomStep = 4;
+using Thumbnail = SampleThumbnailCache::Thumbnail;
+
+auto samplePeak(const SampleBuffer& buffer, f_cnt_t frame) -> Thumbnail::Peak
+{
+	const auto value = buffer.data()[frame].average();
+	return {value, value};
+}
+
+auto fullResolution(const SampleBuffer& buffer) -> Thumbnail
+{
+	Thumbnail result{buffer.size()};
+	for (f_cnt_t i = 0; i < result.size(); ++i) { result[i] = samplePeak(buffer, i); }
+	return result;
+}
+
+// Same bins as [floor(i * count / width), floor((i + 1) * count / width)).
+// Carry the remainder forward to avoid overflow in the products on large files.
+auto aggregate(f_cnt_t count, f_cnt_t width, const auto& peakAt) -> Thumbnail
+{
+	Thumbnail result{width};
+	if (!width) { return result; }
+	const auto stride = count / width;
+	const auto remainder = count % width;
+	f_cnt_t carry = 0;
+	f_cnt_t cursor = 0;
+	for (f_cnt_t i = 0; i < width; ++i)
+	{
+		auto end = cursor + stride;
+		if (carry >= width - remainder)
+		{
+			carry -= width - remainder;
+			++end;
+		}
+		else { carry += remainder; }
+		for (; cursor < end; ++cursor) { result[i] += peakAt(cursor); }
+	}
+	return result;
+}
+
+} // namespace
 
 SampleThumbnailCache::SampleThumbnailCache(const SampleBuffer& buffer)
-	: m_sampleCount{buffer.size()}
+{
+	populate(buffer);
+}
+
+SampleThumbnailCache::SampleThumbnailCache(std::shared_ptr<const SampleBuffer> buffer)
+	: m_source{std::move(buffer)}
+{
+	if (m_source) { populate(*m_source); }
+}
+
+void SampleThumbnailCache::populate(const SampleBuffer& buffer)
 {
 	if (buffer.empty()) { return; }
+	m_sampleCount = buffer.size();
 
-	auto highestResolutionThumbnail = Thumbnail{m_sampleCount};
-	for (f_cnt_t i = 0; i < highestResolutionThumbnail.size(); ++i)
+	if (m_source && m_sampleCount >= AggregationPerZoomStep)
 	{
-		const auto value = buffer.data()[i].average();
-		highestResolutionThumbnail[i] = Thumbnail::Peak{value, value};
+		// Compute the first reduction directly, without a transient peak pair per input frame.
+		m_thumbnails.emplace_back(aggregate(m_sampleCount, m_sampleCount / AggregationPerZoomStep,
+			[&buffer](f_cnt_t i) { return samplePeak(buffer, i); }));
 	}
-
-	// The thumbnail with the highest resolution is the entire sample buffer summed down to mono
-	m_thumbnails.emplace_back(std::move(highestResolutionThumbnail));
+	else { m_thumbnails.emplace_back(fullResolution(buffer)); }
 
 	// The thumbnails after it are increasingly compressed via the peaks being aggregated
 	while (m_thumbnails.back().size() >= AggregationPerZoomStep)
@@ -56,9 +107,20 @@ SampleThumbnailCache::SampleThumbnailCache(const SampleBuffer& buffer)
 
 auto SampleThumbnailCache::nearestThumbnailForWidth(f_cnt_t width) const -> const Thumbnail*
 {
+	if (m_thumbnails.empty()) { return nullptr; }
 	assert(1 <= width && width <= m_sampleCount && "invalid width");
 
-	if (m_thumbnails.empty()) { return nullptr; }
+	if (width > m_thumbnails.front().size())
+	{
+		// Store separately so a zoom change never invalidates earlier thumbnail pointers.
+		if (!m_source) { return &m_thumbnails.front(); }
+		if (!m_fullResolution)
+		{
+			try { m_fullResolution.emplace(fullResolution(*m_source)); }
+			catch (const std::bad_alloc&) { return &m_thumbnails.front(); }
+		}
+		return &*m_fullResolution;
+	}
 
 	// The thumbnails are in descending order, starting from the largest width to the smallest
 	// We want to find the last element that is still greater than the requested width
@@ -78,15 +140,7 @@ auto SampleThumbnailCache::Thumbnail::compress(f_cnt_t outputWidth) const -> Thu
 {
 	assert(outputWidth <= size() && "output width cannot be greater than this thumbnail's width");
 
-	auto compressedThumbnail = Thumbnail{outputWidth};
-	for (f_cnt_t out = 0; out < outputWidth; ++out)
-	{
-		const auto start = m_peaks.begin() + static_cast<f_cnt_t>((out * size()) / outputWidth);
-		const auto end = m_peaks.begin() + static_cast<f_cnt_t>(((out + 1) * size()) / outputWidth);
-		compressedThumbnail[out] = std::accumulate(start, end, Peak{});
-	}
-
-	return compressedThumbnail;
+	return aggregate(size(), outputWidth, [this](f_cnt_t i) { return m_peaks[i]; });
 }
 
 } // namespace lmms

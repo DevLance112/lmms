@@ -37,6 +37,31 @@ QString VocalRecorder::validateDevice(const QString& name, const QStringList& in
 	return {};
 }
 
+QString VocalRecorder::validateFormat(const SDL_AudioSpec& spec, Input input)
+{
+	if (spec.channels != 1 && spec.channels != 2)
+	{
+		return QCoreApplication::translate("VocalRecorder",
+			"The input reports %1 channels. Choose a mono or stereo recording device in Windows.")
+			.arg(static_cast<int>(spec.channels));
+	}
+	if (spec.channels == 1 && input == Input::Right)
+	{
+		return QCoreApplication::translate("VocalRecorder",
+			"This microphone has only one channel. Choose Mono mix or Left only.");
+	}
+	if (input != Input::Mix && input != Input::Left && input != Input::Right)
+	{
+		return QCoreApplication::translate("VocalRecorder", "Select a valid microphone channel.");
+	}
+	if (spec.freq != SampleRate || spec.format != AUDIO_F32SYS || !spec.samples)
+	{
+		return QCoreApplication::translate("VocalRecorder",
+			"SDL could not supply 48 kHz floating-point audio. Check the input format in Windows.");
+	}
+	return {};
+}
+
 int SDLCALL VocalRecorder::watchDevice(void* user, SDL_Event* event) noexcept
 {
 	// SDL may run event watches off the GUI thread. Observe without consuming
@@ -55,6 +80,11 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 {
 	if (m_device || m_stopped) { return false; }
 
+	// SDL2-compat can perform an implicit downmix even with channel changes
+	// allowed, so request the preferred layout wherever SDL can report one.
+	// SDL's disk driver reads headerless raw files in the requested format.
+	const bool rawFile = qstrcmp(SDL_GetCurrentAudioDriver(), "disk") == 0;
+	SDL_AudioSpec preferred{};
 	// The dialog's device list may be stale. Never retry a named device as
 	// nullptr or let an ambiguous name silently pick the first match.
 	if (!device.isEmpty())
@@ -63,7 +93,7 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 		const int count = SDL_GetNumAudioDevices(1);
 		for (int i = 0; i < count; ++i)
 		{
-			if (const auto name = SDL_GetAudioDeviceName(i, 1)) { inputs.append(QString::fromUtf8(name)); }
+			inputs.append(QString::fromUtf8(SDL_GetAudioDeviceName(i, 1)));
 		}
 		m_result.error = validateDevice(device, inputs);
 		if (!m_result.error.isEmpty())
@@ -71,6 +101,26 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 			stop();
 			return false;
 		}
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+		if (!rawFile && SDL_GetAudioDeviceSpec(inputs.indexOf(device), 1, &preferred) != 0) { preferred = {}; }
+#endif
+	}
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+	else if (!rawFile && SDL_GetDefaultAudioInfo(nullptr, &preferred, 1) != 0) { preferred = {}; }
+#endif
+
+	SDL_AudioSpec desired{};
+	desired.freq = SampleRate;
+	desired.format = AUDIO_F32SYS;
+	desired.channels = preferred.channels ? preferred.channels : 2;
+	desired.samples = 512;
+	desired.callback = capture;
+	desired.userdata = this;
+	m_result.error = validateFormat(desired, input);
+	if (!m_result.error.isEmpty())
+	{
+		stop();
+		return false;
 	}
 
 	// Finish the initial disk flush before opening the mic. An unwritable
@@ -96,16 +146,12 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 		}
 		return false;
 	}
-	SDL_AudioSpec desired{};
-	desired.freq = SampleRate;
-	desired.format = AUDIO_F32SYS;
-	desired.channels = 2;
-	desired.samples = 512;
-	desired.callback = capture;
-	desired.userdata = this;
 	const auto name = device.toUtf8();
-	// Request a fixed callback format. SDL converts device-native input as necessary.
-	m_device = SDL_OpenAudioDevice(name.isEmpty() ? nullptr : name.constData(), 1, &desired, nullptr, 0);
+	// SDL must convert the device rate and PCM format to the fixed WAV format.
+	// A legacy backend without a preferred spec can still offer native mono.
+	SDL_AudioSpec actual{};
+	m_device = SDL_OpenAudioDevice(name.isEmpty() ? nullptr : name.constData(), 1, &desired, &actual,
+		rawFile ? 0 : SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
 	if (!m_device)
 	{
 		const auto error = QString::fromUtf8(SDL_GetError());
@@ -115,6 +161,14 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 		return false;
 	}
 	SDL_AddEventWatch(watchDevice, this);
+	const auto formatError = validateFormat(actual, input);
+	if (!formatError.isEmpty())
+	{
+		stop();
+		m_result.error = formatError;
+		return false;
+	}
+	m_channels.store(actual.channels);
 	m_started = true;
 	SDL_PauseAudioDevice(m_device, 0);
 	if (interrupted())
@@ -129,7 +183,8 @@ void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexce
 {
 	auto& self = *static_cast<VocalRecorder*>(user);
 	if (length == 0) { return; }
-	constexpr int frameBytes = 2 * sizeof(float);
+	const auto channels = self.m_channels.load();
+	const int frameBytes = static_cast<int>(channels * sizeof(float));
 	const auto frames = static_cast<std::size_t>(std::max(0, length) / frameBytes);
 	self.m_received += frames;
 	if (self.m_captureEnd.load(std::memory_order_relaxed) != CaptureEnd::None
@@ -143,14 +198,14 @@ void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexce
 	// Reject an entire packet on overflow. Only the take limit can intentionally
 	// split a packet. Never splice the two sides of a dropout together.
 	const auto count = std::min(frames, self.m_frameLimit - self.m_accepted);
-	if (count > self.m_audio.free() / 2)
+	if (count > self.m_audio.free() / channels)
 	{
 		self.m_captureEnd.store(CaptureEnd::Overrun);
 		return;
 	}
-	const auto written = self.m_audio.write(reinterpret_cast<const float*>(bytes), count * 2);
-	self.m_accepted += written / 2;
-	if (written != count * 2) { self.m_captureEnd.store(CaptureEnd::Overrun); }
+	const auto written = self.m_audio.write(reinterpret_cast<const float*>(bytes), count * channels);
+	self.m_accepted += written / channels;
+	if (written != count * channels) { self.m_captureEnd.store(CaptureEnd::Overrun); }
 	else if (self.m_accepted == self.m_frameLimit) { self.m_captureEnd.store(CaptureEnd::Limit); }
 }
 
@@ -167,6 +222,10 @@ try
 	ready.set_value(true);
 
 	std::array<float, 4096> mono;
+	float leftPeak = 0.f;
+	float rightPeak = 0.f;
+	double stereoEnergy = 0.;
+	double mixEnergy = 0.;
 	for (;;)
 	{
 		// Both signals follow the last accepted packet. A UI report of device
@@ -182,17 +241,46 @@ try
 		int count;
 		float peak = 0.f;
 		{
-			const auto samples = m_reader.read_max(2 * mono.size());
-			count = static_cast<int>(samples.size() / 2);
+			const auto channels = m_channels.load();
+			const auto samples = m_reader.read_max(channels * mono.size());
+			count = static_cast<int>(samples.size() / channels);
 			for (int i = 0; i < count; ++i)
 			{
-				const float left = samples[2 * i];
-				const float right = samples[2 * i + 1];
-				mono[i] = input == Input::Left ? left : input == Input::Right ? right : (left + right) * 0.5f;
+				if (channels == 1) { mono[i] = samples[i]; }
+				else
+				{
+					const float left = samples[2 * i];
+					const float right = samples[2 * i + 1];
+					leftPeak = std::max(leftPeak, std::abs(left));
+					rightPeak = std::max(rightPeak, std::abs(right));
+					mono[i] = input == Input::Left ? left : input == Input::Right ? right : (left + right) * 0.5f;
+					if (input == Input::Mix)
+					{
+						stereoEnergy += left * left + right * right;
+						mixEnergy += mono[i] * mono[i];
+					}
+				}
 				peak = std::max(peak, std::abs(mono[i]));
 			}
 		} // Release the ring space before potentially slow disk I/O.
 		if (!writer.write(mono.data(), count)) { break; }
+		// Change the advice as more audio arrives. Never change gain or
+		// channel selection during a take, even if the first bar is silent.
+		auto issue = ChannelIssue::None;
+		if (leftPeak > QuietPeak && rightPeak <= QuietPeak && input != Input::Left)
+		{
+			issue = ChannelIssue::LeftOnly;
+		}
+		else if (rightPeak > QuietPeak && leftPeak <= QuietPeak && input != Input::Right)
+		{
+			issue = ChannelIssue::RightOnly;
+		}
+		else if (leftPeak > QuietPeak && rightPeak > QuietPeak && mixEnergy < 0.005 * stereoEnergy)
+		{
+			// The mixed signal is over 20 dB below the mean input power.
+			issue = ChannelIssue::Cancellation;
+		}
+		m_channelIssue.store(issue);
 		m_frames.store(static_cast<int>(writer.framesWritten()));
 		m_result.peak = std::max(m_result.peak, peak);
 		if (peak > m_peak.load()) { m_peak.store(peak); }
@@ -201,6 +289,7 @@ try
 	m_result.frames = static_cast<int>(writer.framesWritten());
 	m_result.path = writer.filePath();
 	if (!complete) { m_result.error = writer.errorString(); }
+	m_result.channelWarning = channelWarning();
 	m_finished.store(true);
 }
 catch (...)
@@ -209,6 +298,22 @@ catch (...)
 	// destroying the unsatisfied promise also releases the waiting owner.
 	m_result.error = QStringLiteral("The recording writer stopped unexpectedly.");
 	m_finished.store(true);
+}
+
+QString VocalRecorder::channelWarning() const
+{
+	switch (m_channelIssue.load())
+	{
+	case ChannelIssue::LeftOnly:
+		return QCoreApplication::translate("VocalRecorder", "Only the left input has signal. Choose Left only for full level.");
+	case ChannelIssue::RightOnly:
+		return QCoreApplication::translate("VocalRecorder", "Only the right input has signal. Choose Right only for full level.");
+	case ChannelIssue::Cancellation:
+		return QCoreApplication::translate("VocalRecorder",
+			"The inputs nearly cancel in Mono mix. Choose Left only or Right only and record again.");
+	case ChannelIssue::None: return {};
+	}
+	return {};
 }
 
 bool VocalRecorder::interrupted() const

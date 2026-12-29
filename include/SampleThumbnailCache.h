@@ -26,6 +26,9 @@
 #ifndef LMMS_SAMPLE_THUMBNAIL_CACHE_H
 #define LMMS_SAMPLE_THUMBNAIL_CACHE_H
 
+#include <memory>
+#include <optional>
+
 #include "SampleBuffer.h"
 #include "lmms_export.h"
 
@@ -146,6 +149,9 @@ public:
 	 */
 	SampleThumbnailCache(const SampleBuffer& buffer);
 
+	//! Keep the source alive so the full-resolution level can be deferred until deep zoom.
+	explicit SampleThumbnailCache(std::shared_ptr<const SampleBuffer> buffer);
+
 	/**
 	 * @brief Get a thumbnail of the requested width.
 	 *
@@ -163,10 +169,14 @@ public:
 	auto sampleCount() const -> f_cnt_t { return m_sampleCount; }
 
 private:
+	void populate(const SampleBuffer& buffer);
+
 	// Thumbnails are to be in descending order (highest to lowest resolution, or longest to shortest width)
 	// These thumbnails are representative of the entire sample
 	std::vector<Thumbnail> m_thumbnails;
 	f_cnt_t m_sampleCount{};
+	std::shared_ptr<const SampleBuffer> m_source;
+	mutable std::optional<Thumbnail> m_fullResolution;
 };
 
 } // namespace lmms
