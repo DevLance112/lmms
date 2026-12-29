@@ -13,7 +13,8 @@ set(LMMS_TESTS
 )
 
 if(LMMS_HAVE_VOCAL_RECORDER)
-	list(APPEND LMMS_TESTS VocalTakeWriterTest.cpp VocalRecorderTest.cpp VocalRecordingDialogTest.cpp)
+	list(APPEND LMMS_TESTS VocalTakeWriterTest.cpp VocalRecorderTest.cpp VocalRecordingDialogTest.cpp
+		VocalBufferTest.cpp VocalHardwareTest.cpp)
 endif()
 
 foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
@@ -21,7 +22,10 @@ foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 	get_filename_component(LMMS_TEST_NAME ${LMMS_TEST_SRC} NAME_WE)
 
 	add_executable(${LMMS_TEST_NAME} ${LMMS_TEST_SRC})
-	add_test(NAME ${LMMS_TEST_NAME} COMMAND ${LMMS_TEST_NAME})
+	# Never access physical audio devices in the automatic test suite.
+	if(NOT LMMS_TEST_NAME STREQUAL "VocalHardwareTest")
+		add_test(NAME ${LMMS_TEST_NAME} COMMAND ${LMMS_TEST_NAME})
+	endif()
 
 	# TODO CMake 3.12: Propagate usage requirements by linking to lmmsobjs
 	target_include_directories(${LMMS_TEST_NAME} PRIVATE $<TARGET_PROPERTY:lmmsobjs,INCLUDE_DIRECTORIES>)

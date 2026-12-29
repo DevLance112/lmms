@@ -146,7 +146,14 @@ AudioPortAudio::AudioPortAudio(bool& successful, AudioEngine* engine)
 		.hostApiSpecificStreamInfo = nullptr
 	};
 
-	const auto inputParametersPtr = inputDeviceIndex == paNoDevice ? nullptr : &inputParameters; 
+	// PortAudio playback discards input. The Windows vocal recorder opens
+	// its own microphone only when explicitly started in the Song Editor.
+#ifdef LMMS_HAVE_VOCAL_RECORDER
+	const PaStreamParameters* inputParametersPtr = nullptr;
+	(void)inputParameters;
+#else
+	const auto inputParametersPtr = inputDeviceIndex == paNoDevice ? nullptr : &inputParameters;
+#endif
 	auto err = Pa_IsFormatSupported(inputParametersPtr, &outputParameters, sampleRate);
 
 	if (err != paFormatIsSupported)
@@ -272,7 +279,9 @@ private:
 AudioPortAudioSetupWidget::AudioPortAudioSetupWidget(QWidget* parent)
 	: AudioDeviceSetupWidget{AudioPortAudio::name(), parent}
 	, m_backendComboBox{new QComboBox{this}}
+#ifndef LMMS_HAVE_VOCAL_RECORDER
 	, m_inputDevice{new DeviceSelectorWidget{tr("Input device"), Direction::Input}}
+#endif
 	, m_outputDevice(new DeviceSelectorWidget{tr("Output device"), Direction::Output})
 {
 	constexpr auto formVerticalSpacing = 10;
@@ -282,10 +291,14 @@ AudioPortAudioSetupWidget::AudioPortAudioSetupWidget(QWidget* parent)
 
 	form->addRow(tr("Backend"), m_backendComboBox);
 	form->addRow(m_outputDevice);
+#ifndef LMMS_HAVE_VOCAL_RECORDER
 	form->addRow(m_inputDevice);
+#endif
 
 	connect(m_backendComboBox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+#ifndef LMMS_HAVE_VOCAL_RECORDER
 		m_inputDevice->refreshFromConfig(m_backendComboBox->itemData(index).toInt());
+#endif
 		m_outputDevice->refreshFromConfig(m_backendComboBox->itemData(index).toInt());
 	});
 
@@ -313,7 +326,9 @@ void AudioPortAudioSetupWidget::show()
 void AudioPortAudioSetupWidget::saveSettings()
 {
 	ConfigManager::inst()->setValue(tag(), backendAttribute(), m_backendComboBox->currentText());
+#ifndef LMMS_HAVE_VOCAL_RECORDER
 	m_inputDevice->saveToConfig();
+#endif
 	m_outputDevice->saveToConfig();
 }
 } // namespace lmms::gui

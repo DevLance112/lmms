@@ -45,6 +45,8 @@ public:
 	AudioSdl( bool & _success_ful, AudioEngine* audioEngine );
 	~AudioSdl() override;
 
+	bool usedPlaybackFallback() const { return m_playbackFallback; }
+
 	inline static QString name()
 	{
 		return QT_TRANSLATE_NOOP( "AudioDeviceSetupWidget",
@@ -84,6 +86,7 @@ private:
 
 	SDL_AudioSpec m_audioHandle{};
 	SDL_AudioDeviceID m_outputDevice = 0;
+	bool m_playbackFallback = false;
 
 	SDL_AudioSpec m_inputAudioHandle{};
 	SDL_AudioDeviceID m_inputDevice = 0;

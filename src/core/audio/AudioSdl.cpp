@@ -76,6 +76,7 @@ AudioSdl::AudioSdl(bool& _success_ful, AudioEngine* _audioEngine)
 	// If we did not get a device ID try again with the default device if we did not try that before
 	if (m_outputDevice == 0 && !isDefaultPlayback)
 	{
+		m_playbackFallback = true;
 		m_outputDevice = SDL_OpenAudioDevice(nullptr, 0, &m_audioHandle, &actual, 0);
 	}
 

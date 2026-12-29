@@ -175,28 +175,29 @@ void SampleClip::setSampleFile(const QString& sf)
 		float nom = Engine::getSong()->getTimeSigModel().getNumerator();
 		float den = Engine::getSong()->getTimeSigModel().getDenominator();
 		changeLength(DefaultTicksPerBar * (nom / den));
+		emit sampleChanged();
+		emit playbackPositionChanged();
+		return;
 	}
-	else
-	{
-		const auto path = PathUtil::stringToPath(sf);
 
-		// TODO: Return an error value back to the caller (via std::expected or our own polyfill)
-		auto buffer = SampleCache::instance().fetchBuffer(path);
-		if (!buffer) { return; }
+	const auto path = PathUtil::stringToPath(sf);
+	auto buffer = SampleCache::instance().fetchBuffer(path);
+	if (!buffer) { return; }
+	setSampleFileData(std::move(buffer), SampleCache::instance().fetchThumbnailCache(path));
+}
 
-		// TODO: Return an error value back to the caller (via std::expected or our own polyfill)
-		auto thumbnailCache = SampleCache::instance().fetchThumbnailCache(path);
-		if (!thumbnailCache) { return; }
+void SampleClip::setSampleFileData(std::shared_ptr<const SampleBuffer> buffer,
+	std::shared_ptr<const SampleThumbnailCache> thumbnail)
+{
+	if (!buffer || !thumbnail) { return; }
 
-		// Keep the trim of a manually resized clip
-		if (getAutoResize()) { setStartTimeOffset(0); }
+	// Keep the trim of a manually resized clip
+	if (getAutoResize()) { setStartTimeOffset(0); }
 
-		m_sample = Sample{std::move(buffer)};
-		m_sampleThumbnailCache = std::move(thumbnailCache);
-		updateLength();
-
-		fileChanged(m_sample.sampleFile());
-	}
+	m_sample = Sample{std::move(buffer)};
+	m_sampleThumbnailCache = std::move(thumbnail);
+	updateLength();
+	fileChanged(m_sample.sampleFile());
 
 	emit sampleChanged();
 	emit playbackPositionChanged();

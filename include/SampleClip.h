@@ -85,6 +85,9 @@ public:
 	bool isPlaying() const;
 	void setIsPlaying(bool isPlaying);
 	void setSampleBuffer(std::shared_ptr<const SampleBuffer> sb);
+	//! Attach an already decoded file and its matching waveform without touching the filesystem.
+	void setSampleFileData(std::shared_ptr<const SampleBuffer> buffer,
+		std::shared_ptr<const SampleThumbnailCache> thumbnail);
 
 	QString getName() const;
 	const QString& getNameRef() const;

@@ -468,6 +468,7 @@ private:
 	friend class gui::ControllerRackView;
 
 signals:
+	void aboutToClearProject();
 	void projectLoaded();
 	void playbackStateChanged();
 	void playbackPositionJumped();

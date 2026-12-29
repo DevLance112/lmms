@@ -856,6 +856,8 @@ void Song::clearProject()
 {
 	using gui::getGUI;
 
+	emit aboutToClearProject();
+
 	Engine::projectJournal()->setJournalling( false );
 
 	if( m_playing )

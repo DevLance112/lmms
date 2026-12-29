@@ -59,9 +59,13 @@ public:
 		requires(std::is_invocable_r_v<std::shared_ptr<const T>, Factory>)
 	auto fetch(const std::filesystem::path& path, Factory&& factory) -> std::shared_ptr<const T>
 	{
+		// A removable drive or the file itself may disappear between lookups.
+		std::error_code error;
+		const auto lastWriteTime = std::filesystem::last_write_time(path, error);
+		if (error) { return nullptr; }
+
 		auto [it, inserted] = m_entries.try_emplace(path, Entry{});
 		auto& entry = it->second;
-		const auto lastWriteTime = std::filesystem::last_write_time(path);
 
 		if (!inserted && entry.lastWriteTime == lastWriteTime)
 		{
