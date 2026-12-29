@@ -16,9 +16,80 @@
 
 namespace lmms {
 
+namespace {
+QStringList inputNames()
+{
+	QStringList inputs;
+	const int count = SDL_GetNumAudioDevices(1);
+	for (int i = 0; i < count; ++i)
+	{
+		inputs.append(QString::fromUtf8(SDL_GetAudioDeviceName(i, 1)));
+	}
+	return inputs;
+}
+} // namespace
+
 VocalRecorder::~VocalRecorder()
 {
 	stop();
+}
+
+void VocalRecorder::Timing::observe(qint64 arrivalUs, quint64 frames, quint64 cumulativeFrames) noexcept
+{
+	if (!packets)
+	{
+		firstPacketUs = arrivalUs;
+		firstPacketFrames = frames;
+	}
+	lastPacketUs = arrivalUs;
+	lastPacketFrames = frames;
+	++packets;
+	// Regress the difference between delivered audio time and callback
+	// time. A delayed final packet alone should not dictate the drift.
+	const double elapsed = (arrivalUs - firstPacketUs) / 1000.;
+	const double error = (cumulativeFrames - firstPacketFrames) / (SampleRate / 1000.) - elapsed;
+	const double delta = elapsed - m_meanTime;
+	m_meanTime += delta / packets;
+	m_meanError += (error - m_meanError) / packets;
+	m_variance += delta * (elapsed - m_meanTime);
+	m_covariance += delta * (error - m_meanError);
+}
+
+VocalRecorder::PairTiming VocalRecorder::pairTiming(const Result& a, const Result& b)
+{
+	PairTiming info;
+	const auto& first = a.timing;
+	const auto& second = b.timing;
+	info.durationDeltaMs = (b.frames - a.frames) / (SampleRate / 1000.);
+	if (!first.packets || !second.packets)
+	{
+		info.warning = QCoreApplication::translate("VocalRecorder", "One input supplied no audio packets.");
+		return info;
+	}
+	info.available = true;
+	info.startSkewMs = (second.firstPacketUs - first.firstPacketUs) / 1000.;
+	const double commonMs = (std::min(first.lastPacketUs, second.lastPacketUs)
+		- std::max(first.firstPacketUs, second.firstPacketUs)) / 1000.;
+	// Short runs are dominated by packet scheduling jitter. These are
+	// diagnostics only. Never trim, pad or stretch either recording here.
+	if (commonMs >= 10000. && first.packets >= 100 && second.packets >= 100)
+	{
+		info.driftAvailable = true;
+		info.driftMs = (second.driftRate() - first.driftRate()) * commonMs;
+	}
+	if (std::abs(info.startSkewMs) > 20. || std::abs(info.durationDeltaMs) > 25. || std::abs(info.driftMs) > 10.)
+	{
+		info.warning = QCoreApplication::translate("VocalRecorder",
+			"Input timing differs. Check alignment at the beginning and end of the two takes. "
+			"First packet difference %1 ms, saved duration difference %2 ms (B minus A).")
+			.arg(info.startSkewMs, 0, 'f', 1).arg(info.durationDeltaMs, 0, 'f', 1);
+		if (info.driftAvailable)
+		{
+			info.warning += QCoreApplication::translate("VocalRecorder", " Estimated delivery drift %1 ms.")
+				.arg(info.driftMs, 0, 'f', 1);
+		}
+	}
+	return info;
 }
 
 void VocalRecorder::setLoop(double framesPerPass, int leadFrames, int passes)
@@ -80,6 +151,30 @@ QString VocalRecorder::validateDevice(const QString& name, const QStringList& in
 	return {};
 }
 
+QString VocalRecorder::validatePair(const QString& a, const QString& b, const QStringList& inputs)
+{
+	const auto key = [](const QString& name) {
+		return name.simplified().normalized(QString::NormalizationForm_C).toCaseFolded();
+	};
+	const auto first = key(a);
+	const auto second = key(b);
+	if (first.isEmpty() || second.isEmpty() || first == second)
+	{
+		return QCoreApplication::translate("VocalRecorder",
+			"Choose two different inputs by name. The Windows default cannot be paired.");
+	}
+	for (const auto& name : {a, b})
+	{
+		if (const auto error = validateDevice(name, inputs); !error.isEmpty()) { return error; }
+		const auto label = key(name);
+		if (std::count_if(inputs.begin(), inputs.end(), [&](const auto& item) { return key(item) == label; }) != 1)
+		{
+			return QCoreApplication::translate("VocalRecorder", "Input names are ambiguous. Rename them in Windows.");
+		}
+	}
+	return {};
+}
+
 QString VocalRecorder::validateFormat(const SDL_AudioSpec& spec, Input input)
 {
 	if (spec.channels != 1 && spec.channels != 2)
@@ -114,12 +209,66 @@ int SDLCALL VocalRecorder::watchDevice(void* user, SDL_Event* event) noexcept
 	if (event->type == SDL_AUDIODEVICEREMOVED && event->adevice.iscapture && event->adevice.which == self.m_device)
 	{
 		self.m_deviceLost.store(true);
+		self.closeGate();
 	}
 #endif
 	return 1;
 }
 
 bool VocalRecorder::start(const QString& device, Input input, const QString& directory)
+{
+	return prepare(device, input, directory) && begin();
+}
+
+void VocalRecorder::linkPair(VocalRecorder& other)
+{
+	m_peer = &other;
+	other.m_peer = this;
+	m_gate = other.m_gate = &m_pairGate;
+}
+
+bool VocalRecorder::startPair(const QString& device, Input input, const QString& directory,
+	VocalRecorder& other, const QString& otherDevice, Input otherInput)
+{
+	if (m_device || m_stopped) { return false; }
+	const auto refuse = [&](const QString& reason) {
+		stop();
+		m_result.error = reason;
+		return false;
+	};
+	if (this == &other || other.m_device || other.m_stopped || other.m_monitor)
+	{
+		return refuse(QCoreApplication::translate("VocalRecorder",
+			"Pairing requires a separate unused recorder. Monitor only the first input."));
+	}
+	if (input == Input::Split || otherInput == Input::Split || m_framesPerPass != 0 || other.m_framesPerPass != 0)
+	{
+		return refuse(QCoreApplication::translate("VocalRecorder",
+			"Turn off looping and choose a mono channel for each of the two inputs."));
+	}
+	if (const auto error = validatePair(device, otherDevice, inputNames()); !error.isEmpty()) { return refuse(error); }
+
+	// Each callback writes to its own ring. Both devices start paused and
+	// must successfully unpause before either callback can commit samples.
+	linkPair(other);
+	if (!prepare(device, input, directory))
+	{
+		return refuse(QCoreApplication::translate("VocalRecorder", "Input A could not start. %1").arg(stop().error));
+	}
+	if (!other.prepare(otherDevice, otherInput, directory))
+	{
+		return refuse(QCoreApplication::translate("VocalRecorder", "Input B could not start. %1").arg(other.stop().error));
+	}
+	auto priming = Gate::Priming;
+	if (!begin() || !other.begin() || !m_pairGate.compare_exchange_strong(priming, Gate::Live))
+	{
+		return refuse(QCoreApplication::translate("VocalRecorder",
+			"One of the inputs stopped during startup. Check both devices and try again."));
+	}
+	return true;
+}
+
+bool VocalRecorder::prepare(const QString& device, Input input, const QString& directory)
 {
 	if (m_device || m_stopped) { return false; }
 	if (m_framesPerPass < 0 || (input == Input::Split && m_requestedPasses > MaxPasses / 2))
@@ -140,12 +289,7 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 	// nullptr or let an ambiguous name silently pick the first match.
 	if (!device.isEmpty())
 	{
-		QStringList inputs;
-		const int count = SDL_GetNumAudioDevices(1);
-		for (int i = 0; i < count; ++i)
-		{
-			inputs.append(QString::fromUtf8(SDL_GetAudioDeviceName(i, 1)));
-		}
+		const auto inputs = inputNames();
 		m_result.error = validateDevice(device, inputs);
 		if (!m_result.error.isEmpty())
 		{
@@ -228,6 +372,11 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 		return false;
 	}
 	m_channels.store(actual.channels);
+	return true;
+}
+
+bool VocalRecorder::begin()
+{
 	m_started = true;
 	SDL_PauseAudioDevice(m_device, 0);
 	if (interrupted())
@@ -241,7 +390,8 @@ bool VocalRecorder::start(const QString& device, Input input, const QString& dir
 void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexcept
 {
 	auto& self = *static_cast<VocalRecorder*>(user);
-	if (length == 0) { return; }
+	if (length == 0 || (self.m_gate && self.m_gate->load() != Gate::Live)) { return; }
+	const auto arrival = std::chrono::steady_clock::now();
 	const auto channels = self.m_channels.load();
 	const int frameBytes = static_cast<int>(channels * sizeof(float));
 	const auto frames = static_cast<std::size_t>(std::max(0, length) / frameBytes);
@@ -250,7 +400,7 @@ void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexce
 		|| self.m_deviceLost.load() || self.m_finished.load() || self.m_stopped.load()) { return; }
 	if (!bytes || length < 0 || length % frameBytes || reinterpret_cast<std::uintptr_t>(bytes) % alignof(float))
 	{
-		self.m_captureEnd.store(CaptureEnd::Malformed);
+		self.endCapture(CaptureEnd::Malformed);
 		return;
 	}
 
@@ -259,15 +409,20 @@ void SDLCALL VocalRecorder::capture(void* user, Uint8* bytes, int length) noexce
 	const auto count = std::min(frames, self.m_sessionLimit - self.m_accepted);
 	if (count > self.m_audio.free() / channels)
 	{
-		self.m_captureEnd.store(CaptureEnd::Overrun);
+		self.endCapture(CaptureEnd::Overrun);
 		return;
 	}
 	const auto* samples = reinterpret_cast<const float*>(bytes);
 	const auto written = self.m_audio.write(samples, count * channels);
 	self.m_accepted += written / channels;
+	if (written)
+	{
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(arrival.time_since_epoch()).count();
+		self.m_timing.observe(us, written / channels, self.m_accepted);
+	}
 	if (self.m_monitor && written) { self.m_monitor->push(samples, written / channels, channels); }
-	if (written != count * channels) { self.m_captureEnd.store(CaptureEnd::Overrun); }
-	else if (self.m_accepted == self.m_sessionLimit) { self.m_captureEnd.store(CaptureEnd::Limit); }
+	if (written != count * channels) { self.endCapture(CaptureEnd::Overrun); }
+	else if (self.m_accepted == self.m_sessionLimit) { self.endCapture(CaptureEnd::Limit); }
 }
 
 void VocalRecorder::Preview::add(float magnitude)
@@ -288,6 +443,7 @@ try
 {
 	const bool split = input == Input::Split;
 	const int outputs = split ? 2 : 1;
+	const int source = !m_gate ? -1 : m_gate == &m_pairGate ? 0 : 1;
 	const int passes = m_framesPerPass > 0 ? MaxPasses / outputs : 1;
 	m_result.takes.reserve(passes * outputs);
 	std::array<std::array<float, 4096>, 2> audio;
@@ -315,8 +471,9 @@ try
 		std::array<VocalTakeWriter, 2> writers;
 		for (int ch = 0; ch < outputs; ++ch)
 		{
-			if (!writers[ch].open(directory, SampleRate, passes > 1 ? pass : -1, split ? ch : -1))
+			if (!writers[ch].open(directory, SampleRate, passes > 1 ? pass : -1, split ? ch : -1, source))
 			{
+				closeGate();
 				m_result.error = writers[ch].errorString();
 				if (!pass) { ready.set_value(false); }
 				m_finished.store(true);
@@ -370,7 +527,7 @@ try
 			{
 				if (!writers[ch].write(audio[ch].data(), count)) { written = false; }
 			}
-			if (!written) { break; }
+			if (!written) { closeGate(); break; }
 
 			// Advice may change as more audio arrives. Never adjust gain or
 			// channel selection during a take, even if the first bar is silent.
@@ -419,6 +576,7 @@ try
 		if (!m_result.error.isEmpty() || m_result.frames < end || end == static_cast<int>(m_sessionLimit)) { break; }
 	}
 	m_result.channelWarning = channelWarning();
+	closeGate();
 	m_finished.store(true);
 }
 catch (...)
@@ -426,6 +584,7 @@ catch (...)
 	// Never allow an exception to escape a worker thread. If startup failed,
 	// destroying the unsatisfied promise also releases the waiting owner.
 	m_result.error = QStringLiteral("The recording writer stopped unexpectedly.");
+	closeGate();
 	m_finished.store(true);
 }
 
@@ -454,13 +613,14 @@ bool VocalRecorder::interrupted() const
 	if (m_device && m_started && SDL_GetAudioDeviceStatus(m_device) != SDL_AUDIO_PLAYING)
 	{
 		m_deviceLost.store(true);
+		closeGate();
 	}
-	return m_deviceLost.load() || m_captureEnd.load() != CaptureEnd::None || m_finished.load();
+	return m_deviceLost.load() || m_captureEnd.load() != CaptureEnd::None || m_finished.load()
+		|| (m_gate && m_gate->load() == Gate::Closed);
 }
 
-VocalRecorder::Result VocalRecorder::stop()
+void VocalRecorder::closeInput()
 {
-	if (m_finalized) { return m_result; }
 	if (m_device)
 	{
 		interrupted(); // Latch a device fault even if Stop beats the next UI poll.
@@ -469,8 +629,30 @@ VocalRecorder::Result VocalRecorder::stop()
 		m_device = 0;
 	}
 	m_stopped.store(true);
+}
+
+void VocalRecorder::stopPair(VocalRecorder& other)
+{
+	if (m_peer != &other) { return; }
+	// Close both inputs before waiting for either disk flush. Detaching the
+	// peer links here also makes destruction or stop() on either side safe.
+	closeGate();
+	closeInput();
+	other.closeInput();
+	m_peer = other.m_peer = nullptr;
+	stop();
+	other.stop();
+	m_gate = other.m_gate = nullptr;
+}
+
+VocalRecorder::Result VocalRecorder::stop()
+{
+	if (m_peer) { stopPair(*m_peer); }
+	if (m_finalized) { return m_result; }
+	closeInput();
 	if (m_worker.joinable()) { m_worker.join(); }
 	m_finalized = true;
+	m_result.timing = m_timing;
 	m_result.receivedFrames = m_received;
 	m_result.acceptedFrames = m_accepted;
 	m_result.rejectedFrames = m_received - m_accepted;

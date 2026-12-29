@@ -30,6 +30,7 @@
 #include "AudioSdl.h"
 #include "ConfigManager.h"
 #include "GuiApplication.h"
+#include "Mixer.h"
 #include "SampleCache.h"
 #include "SampleClip.h"
 #include "SampleDecoder.h"
@@ -133,11 +134,13 @@ public:
 		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 	}
 
-	void refresh(const VocalRecorder& recorder, bool split)
+	void refresh(const VocalRecorder& recorder, bool split, const VocalRecorder* second)
 	{
-		m_split = split;
+		m_pair = second != nullptr;
+		m_split = split || m_pair;
 		m_left = recorder.preview();
-		if (split) { m_right = recorder.preview(1); }
+		if (m_pair) { m_right = second->preview(); }
+		else if (split) { m_right = recorder.preview(1); }
 		update();
 	}
 
@@ -172,12 +175,13 @@ protected:
 					peak >= 1.f ? QColor(255, 114, 98) : color);
 			}
 		};
-		draw(m_left, heightPerRow / 2, tr("L"), QColor(110, 222, 171));
-		if (m_split) { draw(m_right, heightPerRow + heightPerRow / 2, tr("R"), QColor(121, 192, 255)); }
+		draw(m_left, heightPerRow / 2, m_pair ? tr("A") : tr("L"), QColor(110, 222, 171));
+		if (m_split) { draw(m_right, heightPerRow + heightPerRow / 2, m_pair ? tr("B") : tr("R"), QColor(121, 192, 255)); }
 	}
 
 private:
 	bool m_split = false;
+	bool m_pair = false;
 	QVector<float> m_left, m_right;
 };
 
@@ -250,6 +254,20 @@ SampleClip* importTake(const QString& path, int frames, TimePos position, int co
 SampleClip* addVocalTake(const QString& path, int frames, TimePos position, int compensationMs)
 {
 	return importTake(path, frames, position, compensationMs, {}, false, 0);
+}
+
+int addVocalPair(const VocalRecorder::Result& a, const VocalRecorder::Result& b, TimePos position,
+	int correctionA, int correctionB)
+{
+	// Each endpoint can have a different latency and final length. Neither
+	// file has to be present for the other to survive a partial disk failure.
+	const auto add = [&](const VocalRecorder::Result& source, int correction, const QString& label) {
+		if (source.takes.size() != 1) { return 0; }
+		const auto& take = source.takes.front();
+		return importTake(take.path, take.frames, position, correction, label, false, 0) ? 1 : 0;
+	};
+	const int first = add(a, correctionA, tr(" • Input A"));
+	return first + add(b, correctionB, tr(" • Input B"));
 }
 
 namespace gui {
@@ -352,7 +370,27 @@ void recordVocals(QWidget* parent, bool playSong)
 	const auto split = [&] { return selectedInput() == Input::Split; };
 	const auto passLimit = [&] { return VocalRecorder::MaxPasses / (split() ? 2 : 1); };
 
+	// Never restore a second microphone implicitly. Both devices have to be
+	// named, since a changed system default could otherwise select A twice.
+	auto deviceB = new QComboBox(&dialog);
+	deviceB->setObjectName("vocalInputB");
+	deviceB->setAccessibleName(tr("Second input"));
+	deviceB->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	deviceB->setMinimumContentsLength(24);
+	deviceB->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	deviceB->addItem(tr("Off • Record one device"), QString{});
+	for (int i = 1; i < devices->count(); ++i)
+	{
+		if (!missing || i != selected) { deviceB->addItem(devices->itemText(i), devices->itemData(i)); }
+	}
+	deviceB->setToolTip(tr("Choose a distinct second device for a separate mono track. "
+		"Two devices use separate clocks. For loop passes or synchronized stereo, use a single interface."));
+	if (!looping) { form->addRow(tr("Second &input"), deviceB); }
+	else { deviceB->hide(); }
+	const auto paired = [&] { return deviceB->currentIndex() > 0; };
+
 	auto compensation = new QSpinBox(&dialog);
+	compensation->setObjectName("vocalCorrection");
 	compensation->setAccessibleName(tr("Latency correction"));
 	compensation->setRange(0, 1000);
 	compensation->setSuffix(tr(" ms"));
@@ -368,6 +406,31 @@ void recordVocals(QWidget* parent, bool playSong)
 		form->addRow(tr("Latency correction"), row);
 	}
 	else { compensation->hide(); measure->hide(); }
+	auto secondRow = new QWidget(&dialog);
+	auto secondLayout = new QHBoxLayout(secondRow);
+	secondLayout->setContentsMargins(0, 0, 0, 0);
+	auto channelB = new QComboBox(secondRow);
+	channelB->setObjectName("vocalChannelB");
+	channelB->setAccessibleName(tr("Second input channel"));
+	for (int i = 0; i < 3; ++i) { channelB->addItem(channels->itemText(i), channels->itemData(i)); }
+	auto correctionB = new QSpinBox(secondRow);
+	correctionB->setObjectName("vocalCorrectionB");
+	correctionB->setAccessibleName(tr("Second input latency correction"));
+	correctionB->setRange(0, 1000);
+	correctionB->setSuffix(tr(" ms"));
+	auto measureB = new QPushButton(tr("Measure B…"), secondRow);
+	measureB->setAutoDefault(false);
+	secondLayout->addWidget(new QLabel(tr("Input B"), secondRow));
+	secondLayout->addWidget(channelB, 1);
+	secondLayout->addWidget(correctionB);
+	secondLayout->addWidget(measureB);
+	correctionB->setVisible(playSong);
+	measureB->setVisible(playSong);
+	form->addRow(secondRow);
+	const auto selectedB = [&] { return static_cast<Input>(channelB->currentData().toInt()); };
+	QObject::connect(measureB, &QPushButton::clicked, &dialog, [&] {
+		measureDelay(&dialog, deviceB->currentData().toString(), selectedB(), correctionB);
+	});
 	auto passes = new QSpinBox(&dialog);
 	passes->setObjectName("vocalPassCount");
 	passes->setAccessibleName(tr("Number of loop passes"));
@@ -401,6 +464,22 @@ void recordVocals(QWidget* parent, bool playSong)
 	monitorRow->addWidget(lowCut);
 	monitorRow->addStretch();
 	form->addRow(tr("Playback"), monitorRow);
+	auto effectSource = new QComboBox(&dialog);
+	effectSource->setObjectName("vocalMonitorEffects");
+	effectSource->setAccessibleName(tr("Headphone effects"));
+	effectSource->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	effectSource->setMinimumContentsLength(26);
+	effectSource->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	effectSource->setToolTip(tr("Copy a mixer channel’s effects into the headphones at Start. "
+		"The mic is never sent into the project mixer. Changes to that channel take effect next time."));
+	effectSource->addItem(tr("No mixer effects"), -1);
+	auto mixer = Engine::mixer();
+	for (int i = 0; i < mixer->numChannels(); ++i)
+	{
+		effectSource->addItem(tr("Copy FX • %1 — %2").arg(i).arg(mixer->mixerChannel(i)->m_name), i);
+	}
+	effectSource->setEnabled(false);
+	form->addRow(tr("Headphone FX"), effectSource);
 	auto monitorStatus = new QLabel(&dialog);
 	monitorStatus->setObjectName("monitorStatus");
 	monitorStatus->setTextFormat(Qt::PlainText);
@@ -447,6 +526,14 @@ void recordVocals(QWidget* parent, bool playSong)
 	meter->setValue(0);
 	meter->setFormat(tr("Microphone off"));
 	form->addRow(tr("Input level"), meter);
+	auto meterB = new QProgressBar(&dialog);
+	meterB->setObjectName("vocalMeterB");
+	meterB->setAccessibleName(tr("Second microphone level"));
+	meterB->setRange(0, 60);
+	meterB->setValue(0);
+	meterB->setFormat(tr("Input B off"));
+	meterB->hide();
+	form->addRow(meterB);
 	auto buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
 	auto recover = buttons->addButton(tr("Recover take…"), QDialogButtonBox::HelpRole);
 	recover->setToolTip(tr("Rebuild a WAV from an interrupted Vocal-*.part file without changing the original."));
@@ -457,7 +544,13 @@ void recordVocals(QWidget* parent, bool playSong)
 	const auto updateInput = [&] {
 		const bool absent = missing && devices->currentIndex() == selected;
 		const bool available = sdl && count != 0 && !absent;
-		action->setEnabled(available);
+		const bool distinct = !devices->currentData().toString().isEmpty() && devices->currentData() != deviceB->currentData();
+		const bool validPair = !paired() || (distinct && !split() && !looping);
+		action->setEnabled(available && validPair);
+		deviceB->setEnabled(!looping && count > 0 && (!split() || paired()));
+		secondRow->setVisible(paired());
+		measureB->setEnabled(available && validPair && !sdl->usedPlaybackFallback());
+		monitorBox->setText(paired() ? tr("Monitor A in headphones") : tr("Monitor in headphones"));
 		channels->setEnabled(available);
 		passes->setMaximum(passLimit());
 		measure->setEnabled(available && !sdl->usedPlaybackFallback() && !split());
@@ -476,6 +569,13 @@ void recordVocals(QWidget* parent, bool playSong)
 		{
 			status->setText(tr("Your saved microphone is unavailable. Select another input or reconnect it and reopen this dialog."));
 		}
+		else if (paired())
+		{
+			status->setText(split() ? tr("Choose one channel for input A, or turn off the second input to use Split.")
+				: !distinct ? tr("Choose two different devices by name. Windows default can change during a take.")
+				: tr("Recording A and B as separate 48 kHz mono tracks. Only A can be monitored. "
+					"Independent device clocks may drift. Check alignment after recording."));
+		}
 		else
 		{
 			status->setText(looping
@@ -491,18 +591,29 @@ void recordVocals(QWidget* parent, bool playSong)
 	devices->setEnabled(sdl && count != 0);
 	QObject::connect(devices, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, updateInput);
 	QObject::connect(channels, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, updateInput);
+	QObject::connect(deviceB, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [&] {
+		correctionB->setValue(0);
+		channelB->setCurrentIndex(0);
+		updateInput();
+	});
 	updateInput();
 	QWidget::setTabOrder(devices, channels);
-	QWidget::setTabOrder(channels, playSong ? static_cast<QWidget*>(compensation) : static_cast<QWidget*>(browse));
+	QWidget::setTabOrder(channels, deviceB);
+	QWidget::setTabOrder(deviceB, playSong ? static_cast<QWidget*>(compensation) : static_cast<QWidget*>(channelB));
 	if (devices->isEnabled()) { devices->setFocus(Qt::TabFocusReason); }
 
 	std::unique_ptr<VocalMonitor> monitor; // Outlives the capture callback.
 	VocalRecorder recorder;
+	std::unique_ptr<VocalRecorder> second;
 	double passFrames = 0;
 	int leadFrames = 0;
 	bool active = false;
 	QObject::connect(monitorBox, &QCheckBox::toggled, &dialog, [&](bool enabled) {
-		if (!active) { lowCut->setEnabled(enabled); }
+		if (!active)
+		{
+			lowCut->setEnabled(enabled);
+			effectSource->setEnabled(enabled);
+		}
 		if (monitor) { monitor->setEnabled(enabled); }
 	});
 	QObject::connect(showPreview, &QCheckBox::toggled, &dialog, [&](bool enabled) {
@@ -510,14 +621,17 @@ void recordVocals(QWidget* parent, bool playSong)
 	});
 	bool projectChanged = false;
 	bool signalSeen = false;
+	bool secondSignalSeen = false;
 	QString interruption;
 	QTimer timer;
 	QElapsedTimer progress;
+	QElapsedTimer progressB;
 	auto stopShortcut = new QShortcut(QKeySequence(Qt::Key_Space), &dialog);
 	stopShortcut->setAutoRepeat(false);
 	stopShortcut->setEnabled(false);
 	QObject::connect(stopShortcut, &QShortcut::activated, &dialog, &QDialog::accept);
 	int previousFrames = 0;
+	int previousFramesB = 0;
 	bpm_t initialTempo = 0;
 	// Latch even a short-lived jump or pause. Finish on the GUI timer rather
 	// than reentering Song::stop while a transport change is still underway.
@@ -552,7 +666,8 @@ void recordVocals(QWidget* parent, bool playSong)
 		{
 			song->stop();
 		}
-		recorder.stop();
+		if (second) { recorder.stopPair(*second); }
+		else { recorder.stop(); }
 		monitor.reset();
 	});
 	QObject::connect(recover, &QPushButton::clicked, &dialog, [&] {
@@ -610,6 +725,14 @@ void recordVocals(QWidget* parent, bool playSong)
 		if (monitorBox->isChecked())
 		{
 			monitor = std::make_unique<VocalMonitor>(selectedInput(), lowCut->isChecked());
+			const int source = effectSource->currentData().toInt();
+			QString error;
+			if (source >= 0 && !monitor->prepareEffects(source, error))
+			{
+				monitor.reset();
+				QMessageBox::warning(&dialog, title, error);
+				return;
+			}
 			if (Engine::audioEngine()->audioDev() != sdl || !sdl->startVocalMonitor(*monitor))
 			{
 				monitor.reset();
@@ -619,7 +742,12 @@ void recordVocals(QWidget* parent, bool playSong)
 			}
 			recorder.setMonitor(monitor.get());
 		}
-		if (!recorder.start(devices->currentData().toString(), selectedInput(), directory))
+		if (paired()) { second = std::make_unique<VocalRecorder>(); }
+		const auto name = devices->currentData().toString();
+		const bool started = second
+			? recorder.startPair(name, selectedInput(), directory, *second, deviceB->currentData().toString(), selectedB())
+			: recorder.start(name, selectedInput(), directory);
+		if (!started)
 		{
 			monitor.reset();
 			dialog.reject();
@@ -636,6 +764,9 @@ void recordVocals(QWidget* parent, bool playSong)
 		}
 		devices->setEnabled(false);
 		channels->setEnabled(false);
+		deviceB->setEnabled(false);
+		secondRow->setEnabled(false);
+		meterB->setVisible(second != nullptr);
 		browse->setEnabled(false);
 		recover->hide();
 		compensation->setEnabled(false);
@@ -643,6 +774,7 @@ void recordVocals(QWidget* parent, bool playSong)
 		measure->setEnabled(false);
 		monitorBox->setEnabled(monitor != nullptr);
 		lowCut->setEnabled(false);
+		effectSource->setEnabled(false);
 		monitorStatus->setVisible(monitor != nullptr);
 		waveform->setVisible(showPreview->isChecked());
 		buttons->button(QDialogButtonBox::Cancel)->hide();
@@ -652,6 +784,7 @@ void recordVocals(QWidget* parent, bool playSong)
 		dialog.setWindowTitle(tr("Recording • %1").arg(title));
 		status->setText(tr("Recording…"));
 		progress.start();
+		progressB.start();
 		timer.start(50);
 	});
 	QElapsedTimer lastPreview;
@@ -659,6 +792,12 @@ void recordVocals(QWidget* parent, bool playSong)
 		const auto frames = recorder.frames();
 		if (frames != previousFrames) { previousFrames = frames; progress.restart(); }
 		if (progress.elapsed() > 3000) { interruption = tr("The microphone stopped delivering audio."); }
+		if (second)
+		{
+			const int framesB = second->frames();
+			if (framesB != previousFramesB) { previousFramesB = framesB; progressB.restart(); }
+			if (progressB.elapsed() > 3000) { interruption = tr("Input B stopped delivering audio."); }
+		}
 		if (song->isExporting())
 		{
 			interruption = tr("Recording stopped when export began.");
@@ -667,11 +806,15 @@ void recordVocals(QWidget* parent, bool playSong)
 		{
 			interruption = tr("Song playback was interrupted.");
 		}
-		if (recorder.interrupted() || !interruption.isEmpty()) { dialog.accept(); return; }
+		if (recorder.interrupted() || (second && second->interrupted()) || !interruption.isEmpty())
+		{
+			dialog.accept();
+			return;
+		}
 
 		if (waveform->isVisible() && (!lastPreview.isValid() || lastPreview.elapsed() >= 100))
 		{
-			waveform->refresh(recorder, split());
+			waveform->refresh(recorder, split(), second.get());
 			lastPreview.start();
 		}
 		if (monitor)
@@ -711,26 +854,76 @@ void recordVocals(QWidget* parent, bool playSong)
 			const int total = passes->value() ? passes->value() : passLimit();
 			status->setText(tr("Pass %1 of %2  ·  ").arg(std::min(pass, total)).arg(total) + status->text());
 		}
-		const int db = qRound(20.f * std::log10(std::max(0.001f, peak)));
-		meter->setValue(std::clamp(db + 60, 0, 60));
-		meter->setFormat(peak >= 1.f ? tr("Clipping") : db <= -60 ? tr("Below -60 dBFS") : tr("%1 dBFS").arg(db));
+		const auto displayLevel = [](QProgressBar* bar, float level, const QString& prefix) {
+			const int db = qRound(20.f * std::log10(std::max(0.001f, level)));
+			bar->setValue(std::clamp(db + 60, 0, 60));
+			bar->setFormat(prefix + (level >= 1.f ? tr("Clipping") : db <= -60 ? tr("Below -60 dBFS") : tr("%1 dBFS").arg(db)));
+		};
+		displayLevel(meter, peak, second ? tr("A • ") : QString{});
+		if (second)
+		{
+			const float peakB = second->takePeak();
+			secondSignalSeen |= peakB > VocalRecorder::QuietPeak;
+			displayLevel(meterB, peakB, tr("B • "));
+			if (seconds >= 1 && !secondSignalSeen) { status->setText(status->text() + tr("\nNo audible signal on B.")); }
+		}
 	});
 
 	dialog.exec();
 	if (!active) { return; }
 	timer.stop();
+	if (second) { recorder.stopPair(*second); }
 	const auto result = recorder.stop();
-	if (!result.error.isEmpty()) { interruption = result.error; }
+	const auto ms = playSong ? compensation->value() : 0;
+	const bool canImport = !projectChanged && song->isStopped() && !song->isExporting() && !song->isLoadingProject();
+	if (!result.takes.isEmpty() && playSong && namedOutput && !devices->currentData().toString().isEmpty())
+	{
+		config->setValue("vocalrecorder", "latencyMs", QString::number(ms));
+		config->setValue("vocalrecorder", "input", devices->currentData().toString());
+		config->setValue("vocalrecorder", "output", output);
+	}
+	const auto problems = [](const VocalRecorder::Result& source) {
+		if (!source.error.isEmpty()) { return source.error; }
+		if (!source.channelWarning.isEmpty()) { return source.channelWarning; }
+		if (source.peak <= VocalRecorder::QuietPeak) { return tr("No audible signal. Check the device and input channel."); }
+		return QString{};
+	};
+	QString pairSummary;
+	if (second)
+	{
+		const auto other = second->stop();
+		const auto timing = VocalRecorder::pairTiming(result, other);
+		const auto firstProblem = problems(result);
+		const auto secondProblem = problems(other);
+		if (!firstProblem.isEmpty()) { interruption += tr("\nInput A • %1").arg(firstProblem); }
+		if (!secondProblem.isEmpty()) { interruption += tr("\nInput B • %1").arg(secondProblem); }
+		if (!timing.warning.isEmpty()) { interruption += "\n" + timing.warning; }
+		else if (timing.available)
+		{
+			pairSummary = tr("B relative to A • First packet %1 ms, duration difference %2 ms.")
+				.arg(timing.startSkewMs, 0, 'f', 1).arg(timing.durationDeltaMs, 0, 'f', 1);
+			if (timing.driftAvailable) { pairSummary += tr(" Estimated drift %1 ms.").arg(timing.driftMs, 0, 'f', 1); }
+		}
+		const int added = canImport ? addVocalPair(result, other, position, ms, playSong ? correctionB->value() : 0) : 0;
+		if (added != 2)
+		{
+			interruption += tr("\nAdded %1 of 2 tracks to the project.").arg(added);
+		}
+		if (!interruption.isEmpty())
+		{
+			if (!result.path.isEmpty()) { interruption += tr("\nA • %1").arg(QDir::toNativeSeparators(result.path)); }
+			if (!other.path.isEmpty()) { interruption += tr("\nB • %1").arg(QDir::toNativeSeparators(other.path)); }
+			warn(interruption.trimmed());
+		}
+		else if (getGUI())
+		{
+			TextFloat::displayMessage(tr("Microphones off • Two tracks saved"), pairSummary, QPixmap{}, 6000);
+		}
+		return;
+	}
+	if (!result.error.isEmpty()) { interruption += "\n" + result.error; }
 	if (!result.takes.isEmpty())
 	{
-		const auto ms = playSong ? compensation->value() : 0;
-		if (playSong && namedOutput && !devices->currentData().toString().isEmpty())
-		{
-			config->setValue("vocalrecorder", "latencyMs", QString::number(ms));
-			config->setValue("vocalrecorder", "input", devices->currentData().toString());
-			config->setValue("vocalrecorder", "output", output);
-		}
-		const bool canImport = !projectChanged && song->isStopped() && !song->isExporting() && !song->isLoadingProject();
 		int audiblePass = 0;
 		const int outputs = split() ? 2 : 1;
 		if (looping)
@@ -774,7 +967,7 @@ void recordVocals(QWidget* parent, bool playSong)
 		}
 		if (!interruption.isEmpty())
 		{
-			interruption += result.takes.size() == 1 ? tr("\nWAV saved to %1").arg(QDir::toNativeSeparators(result.path))
+			interruption += result.takes.size() == 1 ? tr("\nWAV saved to %1").arg(QDir::toNativeSeparators(result.takes.front().path))
 				: tr("\n%1 WAVs saved in %2").arg(result.takes.size()).arg(QDir::toNativeSeparators(directory));
 		}
 		else if (getGUI())

@@ -69,7 +69,10 @@ int sp_revsc_init(sp_data *sp, sp_revsc *p)
     for(i = 0; i < 8; i++){
         nBytes += delay_line_bytes_alloc((float) sp->sr, 1, i);
     }
-    sp_auxdata_alloc(&p->aux, nBytes);
+    if (sp_auxdata_alloc(&p->aux, nBytes) != SP_OK) {
+        p->initDone = 0;
+        return SP_NOT_OK;
+    }
     nBytes = 0;
     for (i = 0; i < 8; i++) {
         p->delayLines[i].buf = (SPFLOAT*) (((char*) p->aux.ptr) + nBytes);
@@ -170,7 +173,10 @@ int sp_revsc_compute(sp_data *sp, sp_revsc *p, SPFLOAT *in1, SPFLOAT *in2, SPFLO
     int bufferSize; /* Local copy */
     SPFLOAT dampFact = p->dampFact;
 
-    if (p->initDone <= 0) return SP_NOT_OK;
+    if (p->initDone <= 0) {
+        *out1 = *out2 = 0.f;
+        return SP_NOT_OK;
+    }
 
     /* calculate tone filter coefficient if frequency changed */
 

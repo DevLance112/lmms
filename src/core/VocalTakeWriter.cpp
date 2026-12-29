@@ -73,7 +73,7 @@ bool VocalTakeWriter::writeHeader()
 	return m_file.write(wavHeader(m_sampleRate, m_frames)) == HeaderBytes && syncFile(m_file);
 }
 
-bool VocalTakeWriter::open(const QString& directory, int sampleRate, int pass, int channel)
+bool VocalTakeWriter::open(const QString& directory, int sampleRate, int pass, int channel, int source)
 {
 	if (m_sampleRate != 0 || !m_error.isEmpty()) { return fail(tr("This take has already been used.")); }
 	if (sampleRate <= 0 || sampleRate > std::numeric_limits<quint32>::max() / FrameBytes)
@@ -90,6 +90,7 @@ bool VocalTakeWriter::open(const QString& directory, int sampleRate, int pass, i
 	auto stem = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
 	if (pass >= 0) { stem += QStringLiteral("-P%1").arg(pass + 1, 3, 10, QLatin1Char('0')); }
 	if (channel >= 0) { stem += channel == 0 ? "-L" : "-R"; }
+	if (source >= 0) { stem += source == 0 ? "-A" : "-B"; }
 	m_file.setFileTemplate(dir.absoluteFilePath("Vocal-" + stem + "-XXXXXX.part"));
 	if (!m_file.open() || !writeHeader())
 	{
@@ -216,7 +217,11 @@ QString VocalTakeWriter::recover(const QString& partialPath, QString& error, int
 	}
 
 	VocalTakeWriter copy;
-	if (!copy.open(info.absolutePath(), static_cast<int>(rate))) { error = copy.errorString(); return {}; }
+	// Paired recordings end in -A-XXXXXX.part or -B-XXXXXX.part. Keep this
+	// distinction after recovery without storing a personal device name.
+	const auto tag = info.completeBaseName().right(9).left(3);
+	const int input = tag == "-A-" ? 0 : tag == "-B-" ? 1 : -1;
+	if (!copy.open(info.absolutePath(), static_cast<int>(rate), -1, -1, input)) { error = copy.errorString(); return {}; }
 	std::array<float, 8192> block;
 	for (auto remaining = frames; remaining > 0;)
 	{

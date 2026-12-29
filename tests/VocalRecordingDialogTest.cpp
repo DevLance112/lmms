@@ -172,6 +172,110 @@ private slots:
 		song->clearProject();
 	}
 
+	void secondInputOptIn()
+	{
+		auto song = Engine::getSong();
+		song->clearProject();
+		auto& timeline = song->getTimeline(Song::PlayMode::Song);
+		timeline.setLoopPoints(0, 192);
+		timeline.setLoopEnabled(false);
+		const auto directory = m_temp.filePath("pairs");
+		QVERIFY(QDir().mkpath(directory));
+		QVERIFY(song->guiSaveProjectAs(directory + "/check.mmp"));
+		for (bool loop : {false, true})
+		{
+			timeline.setLoopEnabled(loop);
+			bool checked = false;
+			driveRecordingDialog(true, [&](QDialog* dialog) {
+				auto devices = dialog->findChild<QComboBox*>("vocalInput");
+				auto other = dialog->findChild<QComboBox*>("vocalInputB");
+				auto channel = dialog->findChild<QComboBox*>("vocalChannel");
+				auto channelB = dialog->findChild<QComboBox*>("vocalChannelB");
+				auto action = dialog->findChild<QPushButton*>("recordVocalTake");
+				auto status = dialog->findChild<QLabel*>("vocalStatus");
+				auto correctionB = dialog->findChild<QSpinBox*>("vocalCorrectionB");
+				QVERIFY(devices && other && channel && action && channelB && status && correctionB);
+				QCOMPARE(other->currentIndex(), 0);
+				QCOMPARE(other->isVisible(), !loop);
+				QVERIFY(!channelB->isVisible());
+				QVERIFY(!correctionB->isVisible());
+				if (!loop)
+				{
+					QVERIFY(other->count() > 1);
+					devices->setCurrentIndex(0);
+					other->setCurrentIndex(1);
+					QVERIFY(!action->isEnabled()); // implicit default is unsafe in a pair
+					QVERIFY(status->text().contains("different"));
+					devices->setCurrentIndex(devices->findData(other->currentData()));
+					QVERIFY(!action->isEnabled()); // same named device twice
+					QVERIFY(channelB->isVisible() && correctionB->isVisible());
+					QCOMPARE(channelB->findData(static_cast<int>(VocalRecorder::Input::Split)), -1);
+					// Model a second selection without ever opening a second
+					// device. The real recorder rechecks names on Start.
+					other->addItem("Simulated second device", "Second");
+					other->setCurrentIndex(other->count() - 1);
+					QVERIFY(action->isEnabled());
+					correctionB->setValue(92);
+					channel->setCurrentIndex(channel->findData(static_cast<int>(VocalRecorder::Input::Split)));
+					QVERIFY(!action->isEnabled());
+					other->setCurrentIndex(0);
+					QCOMPARE(correctionB->value(), 0);
+					QVERIFY(action->isEnabled());
+				}
+				checked = true;
+				dialog->reject();
+			});
+			QVERIFY(checked);
+		}
+		timeline.setLoopEnabled(false);
+		QVERIFY(!QDir(directory).exists("Recordings"));
+		QCOMPARE(song->countTracks(), 0);
+	}
+
+	void monitorEffectPreflight()
+	{
+		auto song = Engine::getSong();
+		song->clearProject();
+		const auto directory = m_temp.filePath("fx");
+		QVERIFY(QDir().mkpath(directory));
+		QVERIFY(song->guiSaveProjectAs(directory + "/check.mmp"));
+		int stage = 0;
+		driveRecordingDialog(false, [&](QDialog* dialog) {
+			if (auto msg = qobject_cast<QMessageBox*>(dialog))
+			{
+				QCOMPARE(stage, 1);
+				QVERIFY(msg->text().contains("effect", Qt::CaseInsensitive));
+				++stage;
+				msg->accept();
+				return;
+			}
+			auto monitor = dialog->findChild<QCheckBox*>("vocalMonitor");
+			auto fx = dialog->findChild<QComboBox*>("vocalMonitorEffects");
+			auto start = dialog->findChild<QPushButton*>("recordVocalTake");
+			QVERIFY(monitor && fx && start);
+			if (stage == 0)
+			{
+				QVERIFY(!monitor->isChecked() && !fx->isEnabled());
+				QCOMPARE(fx->currentData().toInt(), -1);
+				monitor->click();
+				QVERIFY(fx->isEnabled());
+				QVERIFY(fx->count() > 1);
+				fx->setCurrentIndex(1); // Master of empty song
+				++stage;
+				QTimer::singleShot(0, start, &QPushButton::click);
+				return;
+			}
+			QCOMPARE(stage, 2);
+			QCOMPARE(start->text(), QString("Start recording"));
+			monitor->click();
+			QVERIFY(!fx->isEnabled());
+			dialog->reject();
+		});
+		QCOMPARE(stage, 2);
+		QCOMPARE(song->countTracks(), 0);
+		QVERIFY(!QDir(directory).exists("Recordings"));
+	}
+
 	void masterVolumeDoesNotAffectMic()
 	{
 		auto song = Engine::getSong();

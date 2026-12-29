@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <QTemporaryDir>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QtTest>
 #include <SDL2/SDL_version.h>
 #include <cmath>
@@ -60,6 +63,16 @@ class VocalBufferTest : public QObject
 		recorder.m_stopped.store(true);
 		recorder.writeTake(m_temp.path(), input, {});
 		return recorder.stop();
+	}
+
+	static bool startSyntheticWriter(VocalRecorder& recorder, const QString& directory)
+	{
+		recorder.m_channels.store(1);
+		std::promise<bool> ready;
+		auto opened = ready.get_future();
+		recorder.m_worker = std::thread(&VocalRecorder::writeTake, &recorder, directory,
+			VocalRecorder::Input::Mix, std::move(ready));
+		return opened.get();
 	}
 
 private slots:
@@ -546,6 +559,188 @@ private slots:
 		QVERIFY(!VocalRecorder::validateDevice("front mic", inputs).isEmpty());
 		QVERIFY(!VocalRecorder::validateDevice("USB microphone", inputs).isEmpty());
 		QVERIFY(!VocalRecorder::validateDevice("Front mic", {}).isEmpty());
+	}
+
+	void pairedDevicesRequireDistinctNames()
+	{
+		using Input = VocalRecorder::Input;
+		const QStringList inputs{"Front mic", "USB mic"};
+		QVERIFY(VocalRecorder::validatePair("Front mic", "USB mic", inputs).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair({}, "USB mic", inputs).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", {}, inputs).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", "Front mic", inputs).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", "Missing", inputs).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", "USB mic", {"Front mic", "USB mic", "USB mic"}).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", "USB mic", {"Front mic", "USB mic", " USB  MIC "}).isEmpty());
+		QVERIFY(!VocalRecorder::validatePair("Front mic", "front mic", {"Front mic", "front mic"}).isEmpty());
+
+		VocalRecorder a, b;
+		QVERIFY(!a.startPair("A", Input::Mix, m_temp.path(), a, "B", Input::Mix));
+		QVERIFY(!a.stop().error.isEmpty());
+		VocalRecorder loop;
+		loop.setLoop(24000);
+		QVERIFY(!loop.startPair("A", Input::Mix, m_temp.path(), b, "B", Input::Mix));
+		QVERIFY(!loop.stop().error.isEmpty());
+		VocalRecorder split;
+		QVERIFY(!split.startPair("A", Input::Mix, m_temp.path(), b, "B", Input::Split));
+		QVERIFY(!split.stop().error.isEmpty());
+		VocalMonitor monitor(Input::Mix);
+		VocalRecorder first;
+		first.setMonitor(&monitor);
+		b.setMonitor(&monitor); // A monitor ring cannot have two producers.
+		QVERIFY(!first.startPair("A", Input::Mix, m_temp.path(), b, "B", Input::Mix));
+		QVERIFY(!first.stop().error.isEmpty());
+	}
+
+	void pairedStartupRollback()
+	{
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		QVERIFY2(SDL_AudioInit("dummy") == 0, SDL_GetError());
+		QCOMPARE(QByteArray(SDL_GetCurrentAudioDriver()), QByteArray("dummy"));
+		using Input = VocalRecorder::Input;
+		VocalRecorder invalid, unused;
+		QVERIFY(!invalid.startPair("Missing A", Input::Mix, dir.path(), unused, "Missing B", Input::Mix));
+		QVERIFY(!invalid.stop().error.isEmpty());
+		QVERIFY(!unused.m_stopped.load()); // Refused before activating either device.
+		// The dummy backend has only one endpoint. Simulate a folder failure
+		// during the second preparation, with the first endpoint still paused.
+		VocalRecorder a, b;
+		a.linkPair(b);
+		QVERIFY(a.prepare({}, Input::Mix, dir.path()));
+		QCOMPARE(SDL_GetAudioDeviceStatus(a.m_device), SDL_AUDIO_PAUSED);
+		QVERIFY(!b.prepare({}, Input::Mix, {}));
+		QVERIFY(!b.stop().error.isEmpty());
+		QVERIFY(a.stop().path.isEmpty() && b.stop().path.isEmpty());
+		QCOMPARE(a.stop().receivedFrames, quint64{0});
+		QVERIFY(!a.m_device && !b.m_device && !a.m_worker.joinable() && !b.m_worker.joinable());
+		QVERIFY(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).isEmpty());
+		SDL_AudioQuit();
+	}
+
+	void pairedIndependentDryFiles()
+	{
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		VocalMonitor monitor(VocalRecorder::Input::Mix, true);
+		VocalRecorder a, b;
+		a.setMonitor(&monitor);
+		a.linkPair(b);
+		QVERIFY(startSyntheticWriter(a, dir.path()));
+		QVERIFY(startSyntheticWriter(b, dir.path()));
+		const QDir files(dir.path());
+		QCOMPARE(files.entryList({"Vocal-*-A-*.part"}, QDir::Files | QDir::Hidden).size(), 1);
+		QCOMPARE(files.entryList({"Vocal-*-B-*.part"}, QDir::Files | QDir::Hidden).size(), 1);
+		const auto feed = [](VocalRecorder& r, int start, int count, float polarity) {
+			std::array<float, 512> samples;
+			for (int i = 0; i < count; ++i) { samples[i] = polarity * marker(start + i); }
+			VocalRecorder::capture(&r, reinterpret_cast<Uint8*>(samples.data()), count * sizeof(float));
+		};
+		feed(a, 0, 64, -1.f); // A callback before B was ready cannot enter the take.
+		QCOMPARE(a.m_received, quint64{0});
+		a.m_pairGate.store(VocalRecorder::Gate::Live);
+		// Unequal packet sizes, different final lengths, a stalled monitor and
+		// more than one full traversal of each independent ring.
+		constexpr int packets = 1300;
+		for (int i = 0; i < packets; ++i)
+		{
+			QTRY_VERIFY_WITH_TIMEOUT(a.m_audio.free() >= 512 && b.m_audio.free() >= 511, 3000);
+			feed(a, i * 512, 512, 1.f);
+			feed(b, i * 511, 511, -1.f);
+		}
+		b.closeGate();
+		feed(a, 0, 123, 1.f);
+		feed(b, 0, 456, 1.f);
+		a.stopPair(b);
+		a.stopPair(b); // Repeated Stop has no effect.
+		for (auto recorder : {&a, &b})
+		{
+			const auto result = recorder->stop();
+			const bool first = recorder == &a;
+			const auto tag = first ? "-A-" : "-B-";
+			const int packet = first ? 512 : 511;
+			const int frames = packet * packets;
+			QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+			QCOMPARE(result.frames, frames);
+			QCOMPARE(result.receivedFrames, quint64(frames));
+			QCOMPARE(result.rejectedFrames, quint64{0});
+			QCOMPARE(result.timing.packets, quint64(packets));
+			QCOMPARE(result.timing.firstPacketFrames, quint64(packet));
+			QCOMPARE(result.timing.lastPacketFrames, quint64(packet));
+			QVERIFY(result.timing.lastPacketUs >= result.timing.firstPacketUs);
+			QCOMPARE(result.takes.size(), 1);
+			QVERIFY(QFileInfo(result.path).fileName().contains(tag));
+			const auto wav = SampleDecoder::decode(result.path);
+			QVERIFY(wav && wav->data.size() == std::size_t(frames));
+			for (int i = 0; i < frames; ++i)
+			{
+				if (wav->data[i].left() != (first ? 1.f : -1.f) * marker(i)) { QFAIL("Pair isolation or order"); }
+			}
+			const auto part = result.path.chopped(4) + ".part";
+			QVERIFY(QFile::copy(result.path, part));
+			QString error;
+			const auto recovered = VocalTakeWriter::recover(part, error);
+			QVERIFY2(QFileInfo(recovered).fileName().contains(tag), qPrintable(error));
+		}
+	}
+
+	void pairedInputFault()
+	{
+		VocalRecorder a, b;
+		a.linkPair(b);
+		QVERIFY(startSyntheticWriter(a, m_temp.path()));
+		QVERIFY(startSyntheticWriter(b, m_temp.path()));
+		a.m_pairGate.store(VocalRecorder::Gate::Live);
+		float sample = 0.5f;
+		VocalRecorder::capture(&a, reinterpret_cast<Uint8*>(&sample), sizeof(float));
+		VocalRecorder::capture(&b, reinterpret_cast<Uint8*>(&sample), sizeof(float));
+		VocalRecorder::capture(&b, nullptr, sizeof(float));
+		QVERIFY(a.interrupted() && b.interrupted());
+		VocalRecorder::capture(&a, reinterpret_cast<Uint8*>(&sample), sizeof(float));
+		const auto healthy = a.stop(); // Stop either recorder, release both.
+		QVERIFY(!b.m_worker.joinable());
+		QCOMPARE(healthy.frames, 1);
+		QVERIFY(healthy.error.isEmpty());
+		const auto failed = b.stop();
+		QCOMPARE(failed.frames, 1);
+		QVERIFY(!failed.error.isEmpty());
+		QVERIFY(QFile::exists(healthy.path) && QFile::exists(failed.path));
+	}
+
+	void pairedTimingDiagnostics()
+	{
+		VocalRecorder::Result a, b;
+		QVERIFY(!VocalRecorder::pairTiming(a, b).available);
+		// 300 seconds of 512-frame packets. Alternate arrival jitter and
+		// delay the final packet on B while its clock runs 100 ppm faster.
+		for (quint64 n = 1; n <= 28125; ++n)
+		{
+			const quint64 frames = n * 512;
+			const auto time = frames * (1000000. / VocalRecorder::SampleRate);
+			const auto jitter = (n % 2) ? 2200 : -2200;
+			a.timing.observe(qRound64(time) + jitter, 512, frames);
+			b.timing.observe(qRound64(time / 1.0001) + 6000 - jitter + (n == 28125 ? 40000 : 0), 512, frames);
+			a.frames = b.frames = static_cast<int>(frames);
+			if (n == 90)
+			{
+				const auto shortRun = VocalRecorder::pairTiming(a, b);
+				QVERIFY(shortRun.available && !shortRun.driftAvailable && shortRun.warning.isEmpty());
+				QVERIFY(std::abs(shortRun.startSkewMs - 1.6) < 0.01);
+			}
+		}
+		const auto compared = VocalRecorder::pairTiming(a, b);
+		QVERIFY(compared.driftAvailable && !compared.warning.isEmpty());
+		QVERIFY(std::abs(compared.driftMs - 30.) < 0.1);
+		QVERIFY(std::abs(VocalRecorder::pairTiming(b, a).driftMs + 30.) < 0.1);
+		QVERIFY(VocalRecorder::pairTiming(a, a).warning.isEmpty());
+		b = a;
+		b.frames -= 2400;
+		const auto differentLengths = VocalRecorder::pairTiming(a, b);
+		QCOMPARE(differentLengths.durationDeltaMs, -50.);
+		QVERIFY(!differentLengths.warning.isEmpty());
+		b = a;
+		b.timing.firstPacketUs += 21000;
+		QVERIFY(!VocalRecorder::pairTiming(a, b).warning.isEmpty());
 	}
 
 	void deviceInterruption()

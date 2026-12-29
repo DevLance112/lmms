@@ -18,6 +18,7 @@ Start with the [Windows recording guide](Windows-vocal-recording.md). All 15 CTe
 | 06 · Timing | The dialog recognized an 81 ms simulated delay, retained the prior value on cancellation or poor matches and removed its preview. Ten offline renders verified correction at two positions. Live frame counts yielded a clock estimate only. | Repeat the chirp trials and five-minute acoustic test unmuted. Verify a shared interface separately. |
 | 07–12 · Everyday use | [P1 results](#p1-results) cover channel selection, rates, retakes, keyboard operation, long takes and compatibility. | Finish the live and first-time user checks listed below. |
 | 13, 14 | [P2 results](#p2-results) cover opt-in headphone monitoring, two isolated inputs on one interface, live waveforms and repeated loop takes. | Validate headphone sound and two physical sources on a shared interface. |
+| 15, 16 | [P3 results](#p3-results) cover two independently clocked devices and live headphone effects copied from a mixer channel. | Check audible alignment on both devices and listen for headphone glitches in a busy project. |
 
 ### Results for this Windows build
 
@@ -163,6 +164,41 @@ These values sample the smoothed age of the oldest packet used in an output call
 ### Remaining live checks
 
 With headphones connected, select their exact name and verify that a single voice is centered and that disabling the monitor silences it. Test an actual interface with the mic on the left and a second source on the right. Run the [split test](Windows-vocal-recording.md#optional-hardware-checks), audition each track alone, then listen through ten loop passes with monitoring on and off. Check timing against an audible reference at the first and last boundaries. A muted mono device cannot establish acoustic delay, channel separation through a physical interface, sound quality or feedback behavior.
+
+## P3 results
+
+The original plan ended at 14. This follow-up covers the two remaining needs from [the multiple-input and monitoring request](https://github.com/LMMS/lmms/issues/8027). See [recording with two devices](Windows-vocal-recording.md#record-two-devices-together) and [using mixer effects in headphones](Windows-vocal-recording.md#use-mixer-effects-in-headphones).
+
+### 15. Independent inputs
+
+**Question.** Can two Windows recording devices keep separate dry files when they start at different times, deliver different packet sizes or stop unexpectedly?
+
+**Design.** The [recorder](../src/core/audio/VocalRecorder.cpp) validates two unique names against SDL's current input list. Both inputs open paused. A shared start flag admits packets only after both are running. Each input has a separate ring, writer, waveform, channel selection and optional delay correction. On a fault, the flag closes for both. Stop closes both inputs before waiting for the writers. Each file carries its A or B label through recovery. Input B is an explicit choice for each take. Monitoring follows A. Two-device mode uses one pass, with one mono track per device.
+
+**Timing.** Different devices have independent clocks. Packet delivery times cannot establish physical sample alignment. The recorder reports the first callback difference and the difference in final WAV duration. With at least ten seconds of overlap and 100 packets on each side it also fits each stream's delivered audio time against the steady clock. A difference over 20 ms at startup, 25 ms in saved duration or 10 ms in estimated drift prompts an alignment check. These are warning thresholds. Neither file is padded, cut short or resampled to fit the other.
+
+**Tests.** [Synthetic capture tests](../tests/VocalBufferTest.cpp) pushed 1,300 packets of 512 and 511 frames into independent rings. All 665,600 A samples and 664,300 B samples matched after decoding. The tests also checked duplicate and ambiguous names, startup rollback, a fault on B, recovery labels, repeated Stop and simulated clock drift. The [dialog test](../tests/VocalRecordingDialogTest.cpp) checked that the default device cannot be paired, the same name cannot be used twice and choosing Split blocks paired capture. A separate Windows probe rejected the same named USB mic twice before opening it. Differently named aliases of the same physical input cannot be detected reliably with SDL2.
+
+The simulated five-minute case used two 512-frame streams, one 100 parts per million faster than the other, with alternating arrival jitter and a 40 ms delay on the last callback. The estimate tracked the expected 30 ms separation to within 0.1 ms. A short take reports packet and duration differences only. This simulation tests the estimator under known conditions and cannot certify the accuracy of a particular USB device.
+
+The [paired import test](../tests/VocalRecorderTest.cpp) placed 48,000 and 46,789 frames on separate tracks at tick 307. At 120 BPM, corrections of 50 and 125 ms became five and twelve ticks of nondestructive trim. Track names, positions, trims and original sample counts survived undo, redo and reopening the compressed project. After removing A's test WAV, B still imported with its original correction.
+
+### 16. Live headphone effects
+
+**Question.** Can a singer hear the sound of a mixer rack without printing that sound into the recording, changing the mixer or leaving a delayed mic signal in the next export?
+
+**Design.** The [monitor processor](../src/core/audio/VocalMonitorEffects.cpp) snapshots a selected channel's static effect controls at Start. It supports Amplifier, Bass Booster and ReverbSC in rack order, up to eight enabled effects. The callback processes a private copy after rendering the backing track. Wet levels apply before the monitor output limit. Mute clears private filter and reverb history. The monitor never feeds a project channel, and uses none of the channel's fader, routing or send state. The saved WAVs still come from the input writers. Racks containing other plug-ins, linked parameters, controllers or automation are outside this design and are rejected before capture.
+
+**Native comparison.** The [playback test](../tests/VocalPlaybackTest.cpp) ran a stereo stimulus and its reverb tail through the native three-plug-in chain and the private processor. Maximum absolute sample difference was 2.24 × 10⁻⁸. The native rack settings and project modification flag were unchanged. The test deleted the source channel, checked monitor gain, muted and resumed into silence, and confirmed that timing-only mode left the playback samples unchanged. The dialog test rejected an empty rack before creating any recording.
+
+**Physical stream.** Windows 11 x64, SDL WASAPI, a named mono USB input at 48 kHz and a named 44.1 kHz output. An explicit timing-only run exercised the actual callbacks with a reference Amplifier and ReverbSC chain. The output received no mic audio. Both endpoints stayed muted. Both runs completed ten passes plus a partial pass, verified the waveforms against the saved WAVs, released the microphone and removed the files. Both reported exit 3 because the input was near −135 dBFS.
+
+| Playback buffer | Input frames received and saved | Rejected | Output frames processed with effects | Queue median / p95 | Gaps |
+| --- | --- | --- | --- | --- | --- |
+| 256 | 126,976 | 0 | 115,179 | 35.91 / 38.29 ms | 0 |
+| 1024 | 126,464 | 0 | 114,369 | 51.11 / 52.91 ms | 0 |
+
+The monitor and recorder use different rates and start times. Their frame totals should differ. Queue times exclude converters, Windows output buffering and acoustic delay. Listening through headphones, assessing room bleed and checking real singing still require an audible source.
 
 ## Evidence to collect
 

@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "AudioSdl.h"
+#include "VocalMonitorEffects.h"
 #include "VocalRecorder.h"
 
 namespace lmms {
@@ -42,6 +43,10 @@ public:
 		return m_lost.load();
 	}
 	unsigned dropouts() const { return m_dropouts.load(); }
+	// GUI thread only, before attaching the monitor or opening the input.
+	bool prepareEffects(int mixerIndex, QString& error);
+	bool prepareReferenceEffects(QString& error); // Silent hardware probe only
+	unsigned effectFrames() const { return m_effectFrames.load(); }
 
 	// Smoothed age of the first packet mixed in each callback. This excludes
 	// Windows buffering, A/D, D/A, Bluetooth and acoustic propagation.
@@ -76,7 +81,11 @@ public:
 	void mix(float* output, std::size_t frames, int rate) noexcept
 	{
 		if (!output || !frames) { return; }
-		if (!supported(frames, rate)) { m_lost.store(true); return; }
+		if (!supported(frames, rate) || (m_effects.rate() && m_effects.rate() != rate))
+		{
+			m_lost.store(true);
+			return;
+		}
 		auto read = m_read.load(std::memory_order_relaxed);
 		const auto written = m_written.load(std::memory_order_acquire);
 		const auto epoch = m_epoch.load();
@@ -151,14 +160,18 @@ public:
 			using Input = VocalRecorder::Input;
 			const float mono = m_input == Input::Left ? l : m_input == Input::Right ? r : (l + r) * 0.5f;
 			m_gain = std::min(1.f, m_gain + ramp);
-			add(output[i * 2], m_input == Input::Split ? l : mono, coefficient, m_left);
-			add(output[i * 2 + 1], m_input == Input::Split ? r : mono, coefficient, m_right);
+			float left = filter(m_input == Input::Split ? l : mono, coefficient, m_left);
+			float right = filter(m_input == Input::Split ? r : mono, coefficient, m_right);
+			if (m_effects.rate()) { m_effects.process(left, right); }
+			add(output[i * 2], left);
+			add(output[i * 2 + 1], right);
 			m_phase += step;
 			const auto advance = static_cast<std::size_t>(m_phase);
 			read += advance;
 			m_phase -= advance;
 		}
 		m_read.store(read, std::memory_order_release);
+		if (m_effects.rate()) { m_effectFrames.fetch_add(static_cast<unsigned>(frames - first), std::memory_order_relaxed); }
 	}
 
 private:
@@ -193,7 +206,7 @@ private:
 
 	static float sanitize(float x) { return std::isfinite(x) ? std::clamp(x, -1.f, 1.f) : 0.f; }
 
-	void add(float& output, float sample, float coefficient, float& low) const noexcept
+	float filter(float sample, float coefficient, float& low) const noexcept
 	{
 		if (m_lowCut)
 		{
@@ -201,6 +214,12 @@ private:
 			if (std::abs(low) < 1e-20f) { low = 0.f; }
 			sample -= low;
 		}
+		return sample;
+	}
+
+	void add(float& output, float sample) const noexcept
+	{
+		// Apply the limit after all effects, including high-gain chains.
 		const float contribution = sanitize(sample) * m_gain * 0.125f; // at most -18 dBFS
 		// Timing probes use the real callback schedule without sending any
 		// microphone audio to the output, even when the input has full signal.
@@ -212,6 +231,7 @@ private:
 
 	void reset() noexcept
 	{
+		if (m_effects.rate()) { m_effects.reset(); }
 		m_phase = 0.;
 		m_gain = m_left = m_right = 0.f;
 		m_live = false;
@@ -221,6 +241,8 @@ private:
 	const VocalRecorder::Input m_input;
 	const bool m_lowCut;
 	const Output m_output;
+	VocalMonitorEffects m_effects;
+	std::atomic<unsigned> m_effectFrames{0};
 	AudioSdl* m_owner = nullptr;
 	SDL_AudioDeviceID m_device = 0;
 	const std::unique_ptr<Frame[]> m_queue = std::make_unique<Frame[]>(Capacity);

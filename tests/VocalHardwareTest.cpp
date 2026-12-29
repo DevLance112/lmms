@@ -22,13 +22,74 @@
 #include "Song.h"
 #include "VocalMonitor.h"
 #include "VocalRecorder.h"
+#include "VocalRecordingDialog.h"
 #include "VocalTiming.h"
 
 namespace lmms {
 namespace {
+// Requires two distinct, explicitly named endpoints. The originals are never
+// replayed and are removed with the test's temporary folder on every return.
+int runPair(const QString& inputA, const QString& inputB, const QString& directory)
+{
+	auto song = Engine::getSong();
+	song->clearProject();
+	song->setTempo(120);
+	VocalRecorder a, b;
+	using Input = VocalRecorder::Input;
+	if (!a.startPair(inputA, Input::Mix, directory, b, inputB, Input::Mix))
+	{
+		qWarning() << a.stop().error;
+		return 1;
+	}
+	QElapsedTimer watch;
+	watch.start();
+	while (watch.elapsed() < 12000 && !a.interrupted() && !b.interrupted())
+	{
+		QCoreApplication::processEvents();
+		QThread::msleep(10);
+	}
+	a.stopPair(b);
+	const auto first = a.stop();
+	const auto second = b.stop();
+	const auto timing = VocalRecorder::pairTiming(first, second);
+	qInfo() << "input_A_frames" << first.frames << "input_B_frames" << second.frames
+		<< "start_skew_ms" << timing.startSkewMs << "duration_difference_ms" << timing.durationDeltaMs
+		<< "estimated_drift_ms" << timing.driftMs << "drift_available" << timing.driftAvailable;
+	if (first.path == second.path || !timing.available || !timing.driftAvailable) { return 1; }
+	for (const auto* result : {&first, &second})
+	{
+		if (!result->error.isEmpty() || result->frames < 10 * VocalRecorder::SampleRate
+			|| result->receivedFrames != static_cast<quint64>(result->frames) || result->rejectedFrames
+			|| result->takes.size() != 1
+			|| !SampleDecoder::decodeVocalTake(result->path, result->frames, VocalRecorder::SampleRate))
+		{
+			qWarning() << "Pair interrupted or invalid." << result->error;
+			return 1;
+		}
+	}
+	// The empty test project stays stopped and is never saved or played.
+	if (addVocalPair(first, second, TimePos{307}, 50, 125) != 2) { return 1; }
+	for (int i = 0; i < 2; ++i)
+	{
+		auto clip = dynamic_cast<SampleClip*>(song->tracks().at(i)->getClip(0));
+		if (!clip || clip->startPosition().getTicks() != 307 || clip->startTimeOffset().getTicks() != (i ? -12 : -5)
+			|| clip->sample().sampleSize() != static_cast<std::size_t>(i ? second.frames : first.frames)) { return 1; }
+	}
+	song->clearProject();
+	qInfo() << "Paired tracks imported with independent non-destructive trims.";
+	if (!timing.warning.isEmpty()) { qWarning() << timing.warning; return 1; }
+	if (std::min(first.peak, second.peak) <= VocalRecorder::QuietPeak)
+	{
+		qWarning() << "At least one input was nearly silent.";
+		return 3;
+	}
+	qInfo() << "Two independent files verified. Callback times exclude physical input latency.";
+	return 0;
+}
+
 // Run the real transport with a silent arrangement. Do not monitor, replay,
 // or print microphone samples. All WAVs belong to main's temporary directory.
-int runLoops(const QString& mic, const QString& directory, bool split, AudioSdl* timingOutput)
+int runLoops(const QString& mic, const QString& directory, bool split, AudioSdl* timingOutput, bool effects)
 {
 	constexpr int tick = 307;
 	constexpr int loopTicks = 24;
@@ -53,6 +114,12 @@ int runLoops(const QString& mic, const QString& directory, bool split, AudioSdl*
 	VocalRecorder recorder;
 	if (timingOutput)
 	{
+		QString error;
+		if (effects && !timing.prepareReferenceEffects(error))
+		{
+			qWarning() << "Cannot prepare the silent effects probe." << error;
+			return 1;
+		}
 		if (!timingOutput->startVocalMonitor(timing))
 		{
 			qWarning() << "Cannot attach the silent timing probe to the named output.";
@@ -91,6 +158,7 @@ int runLoops(const QString& mic, const QString& directory, bool split, AudioSdl*
 	// Match the dialog's stop order. Once capture has stopped, leaving the
 	// monitor running while decoding the WAVs creates a spurious underrun.
 	const auto liveGaps = timing.dropouts();
+	const auto processed = timing.effectFrames();
 	const bool outputLost = timingOutput && timing.lostOutput();
 	timing.setEnabled(false);
 	song->stop();
@@ -162,6 +230,11 @@ int runLoops(const QString& mic, const QString& directory, bool split, AudioSdl*
 		std::sort(ages.begin(), ages.end());
 		qInfo() << "silent_queue_median_ms" << ages[ages.size() / 2] << "p95_ms" << ages[ages.size() * 95 / 100]
 				<< "monitor_gaps" << liveGaps << "excludes Windows and physical device delay";
+		if (effects)
+		{
+			qInfo() << "silent_effect_frames" << processed;
+			if (processed < 2u * Engine::audioEngine()->outputSampleRate()) { return 1; }
+		}
 		if (liveGaps) { return 1; }
 	}
 	if (peaks[0] <= VocalRecorder::QuietPeak || (split && peaks[1] <= VocalRecorder::QuietPeak))
@@ -289,14 +362,16 @@ int main(int argc, char** argv)
 	const auto args = app.arguments();
 	const bool playbackOnly = args.size() == 5 && args[1] == "--playback" && (args[4] == "SDL" || args[4] == "PortAudio");
 	const bool timing = (args.size() == 4 || (args.size() == 5 && (args[4] == "256" || args[4] == "1024")))
-		&& args[1] == "--timing";
+		&& (args[1] == "--timing" || args[1] == "--timing-fx");
+	const bool pair = args.size() == 4 && args[1] == "--pair";
 	const bool loops = timing || (args.size() == 3 && (args[1] == "--loops" || args[1] == "--split"));
 	const bool micOnly = args.size() == 3 && args[1] == "--mic";
 	const bool acoustic = args.size() == 4 && (args[1] == "--chirps" || args[1] == "--repeat" || args[1] == "--drift");
-	if ((!micOnly && !loops && !acoustic && !playbackOnly) || args[2].isEmpty()
-		|| ((acoustic || playbackOnly || timing) && args[3].isEmpty()))
+	if ((!micOnly && !loops && !acoustic && !playbackOnly && !pair) || args[2].isEmpty()
+		|| ((acoustic || playbackOnly || timing || pair) && args[3].isEmpty()))
 	{
-		qInfo() << "Use --mic|--loops|--split <input>, --timing <input> <output> [256|1024], "
+		qInfo() << "Use --mic|--loops|--split <input>, --timing|--timing-fx <input> <output> [256|1024], "
+				   "--pair <inputA> <inputB>, "
 				   "--chirps|--repeat|--drift <input> <output>, or --playback <input> <output> SDL|PortAudio."
 				<< "These tests access real audio hardware.";
 		return 2;
@@ -377,9 +452,10 @@ int main(int argc, char** argv)
 	qInfo() << "driver" << SDL_GetCurrentAudioDriver() << "output_rate" << Engine::audioEngine()->outputSampleRate()
 			<< "buffer" << Engine::audioEngine()->framesPerAudioBuffer();
 	if (!ok) { qWarning() << "Requested playback device unavailable or ambiguous. Test stopped."; }
-	if (loops)
+	if (loops || pair)
 	{
-		const int status = ok ? runLoops(args[2], temp.path(), args[1] == "--split", timing ? sdl : nullptr) : 1;
+		const int status = !ok ? 1 : pair ? runPair(args[2], args[3], temp.path())
+			: runLoops(args[2], temp.path(), args[1] == "--split", timing ? sdl : nullptr, args[1] == "--timing-fx");
 		Engine::destroy();
 		if (!temp.remove()) { qWarning() << "Cannot remove temporary recording folder" << temp.path(); return 1; }
 		return status;

@@ -76,6 +76,7 @@ private:
 
 
 	friend class gui::EffectRackView;
+	friend class VocalMonitorEffects;
 
 
 signals:

@@ -359,6 +359,64 @@ private slots:
 		verifyProject(moved + "/portable.mmpz", true);
 	}
 
+	void pairedImportAndUndo()
+	{
+		auto song = Engine::getSong();
+		song->clearProject();
+		song->setTempo(120);
+		Engine::projectJournal()->setJournalling(true);
+		const auto record = [&](int count, float sample) {
+			VocalRecorder recorder;
+			recorder.m_channels.store(1);
+			std::vector<float> data(count, sample);
+			VocalRecorder::capture(&recorder, reinterpret_cast<Uint8*>(data.data()), count * sizeof(float));
+			recorder.m_stopped.store(true);
+			recorder.writeTake(m_temp.path(), VocalRecorder::Input::Mix, {});
+			return recorder.stop();
+		};
+		const auto a = record(48000, 0.25f);
+		const auto b = record(46789, -0.125f);
+		QVERIFY2(a.error.isEmpty(), qPrintable(a.error));
+		QVERIFY2(b.error.isEmpty(), qPrintable(b.error));
+		QCOMPARE(addVocalPair(a, b, 307, 50, 125), 2);
+		const auto verify = [&] {
+			QCOMPARE(song->countTracks(), 2);
+			for (int i = 0; i < 2; ++i)
+			{
+				const auto track = song->tracks().at(i);
+				QVERIFY(track->name().contains(i ? "Input B" : "Input A"));
+				QCOMPARE(track->numOfClips(), 1);
+				const auto clip = dynamic_cast<SampleClip*>(track->getClip(0));
+				QVERIFY(clip);
+				QCOMPARE(clip->startPosition().getTicks(), 307);
+				QCOMPARE(clip->startTimeOffset().getTicks(), i ? -12 : -5);
+				QCOMPARE(clip->sample().sampleSize(), i ? 46789u : 48000u);
+				QCOMPARE(clip->sample().data()[0].left(), i ? -0.125f : 0.25f);
+			}
+		};
+		verify();
+		Engine::projectJournal()->undo();
+		QCOMPARE(song->tracks().at(0)->numOfClips(), 1);
+		QCOMPARE(song->tracks().at(1)->numOfClips(), 0);
+		QVERIFY(QFile::exists(a.path) && QFile::exists(b.path));
+		Engine::projectJournal()->redo();
+		verify();
+		const auto project = m_temp.filePath("paired.mmpz");
+		song->getSaveOptions().saveAsProjectBundle.setValue(false);
+		QVERIFY(song->guiSaveProjectAs(project));
+		song->clearProject();
+		song->loadProject(project);
+		verify();
+		song->clearProject();
+		// Losing A must not prevent importing B with its own label and correction.
+		QVERIFY(QFile::remove(a.path));
+		QCOMPARE(addVocalPair(a, b, 307, 50, 125), 1);
+		QCOMPARE(song->countTracks(), 1);
+		QVERIFY(song->tracks().front()->name().contains("Input B"));
+		QCOMPARE(song->tracks().front()->getClip(0)->startTimeOffset().getTicks(), -12);
+		song->clearProject();
+	}
+
 	void missingTakeDoesNotChangeProject()
 	{
 		auto song = Engine::getSong();

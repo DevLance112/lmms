@@ -14,10 +14,21 @@ This experimental fork adds microphone recording to the Song Editor in Windows b
 ### Choosing a channel
 
 - A mono microphone records at full level. Selecting **Right only** on a detected mono device gives an error because that channel does not exist.
-- For two sources such as a vocal mic and a guitar on the same interface, select the stereo input and **Split left and right into two tracks**. The left and right sides each get a full-level mono WAV. Both tracks play centered after recording. Pan them as desired in the song. Split requires two channels reported by the driver. Two independent USB devices have separate sample clocks and cannot be combined here.
+- For two sources such as a vocal mic and a guitar on the same interface, select the stereo input and **Split left and right into two tracks**. The left and right sides each get a full-level mono WAV. Both tracks play centered after recording. Pan them as desired in the song. Split requires two channels reported by the driver. For two separate devices, use the following procedure.
 - On a stereo input, **Mono mix** averages left and right. Opposite polarity can cancel a voice. LMMS warns if the channels nearly cancel or the selected input misses the side with signal. Stop, select the connected side and record again. Existing recordings stay unchanged.
 - LMMS checks the layout SDL reports and rejects inputs with more than two channels. If Windows exposes a pre-mixed input, select a mono or stereo endpoint in your interface settings. The app cannot recover channels mixed together by a driver.
 - Changing the LMMS master volume affects playback only. The mic can still pick up speakers in the room. Use headphones and check the meter.
+
+## Record two devices together
+
+This experimental mode creates two independent mono tracks. If you need accurate stereo timing or repeated loop passes, use two inputs on one interface with **Split** instead.
+
+1. Stop playback and turn off the song loop. Open **Mic** or **Mic + song**. Choose input A by name. Choose **Mono mix**, **Left only** or **Right only** for that device.
+2. Set **Second input** to a different named recording device. Choose its channel under **Input B**. Start is unavailable when A is the Windows default or the same device as B. Some drivers expose one physical device under several names. Verify each source on the meters.
+3. For **Mic + song**, enter a separate correction for each device if known. **Measure delay** checks A and **Measure B…** checks B. Each plays chirps after confirmation. Use headphones again before recording. Monitoring follows A only.
+4. Click **Start recording**. Both inputs must open successfully before the recorder accepts either signal. Watch the A and B meters. Press **Space** to keep both. A device error ends both recordings and keeps usable audio. The WAV and recovery filenames include **-A-** or **-B-**. Undo removes one clip at a time and leaves both files on disk.
+
+Each device has its own clock. Record a clap near the beginning and end to check alignment before using a long take. LMMS compares packet arrival times and file lengths, and estimates relative clock drift on takes of at least ten seconds. These are delivery estimates. Hardware latency can differ even when the numbers match. Adjust the clips after listening. The recorder never pads or stretches a file to hide a difference. Input B starts off every time you reopen the dialog.
 
 ## Headphone monitoring
 
@@ -29,6 +40,12 @@ Software monitoring starts **off** each time you open the recorder. If your inte
 4. Uncheck the monitor to silence it immediately while continuing the take. If enabled at Start, you can switch it back on during the same take. Output loss disables monitoring. Check the dry recording if either device disconnects.
 
 **Monitor queue** shows the smoothed time from receiving an input packet to mixing it in the playback callback. Windows, converters and headphone hardware add more delay. Do not enter this number as recording compensation. A monitor gap means the headphone feed had an interruption. Captured audio has its own buffer and separate warnings.
+
+### Use mixer effects in headphones
+
+Set up a mixer channel with **Amplifier**, **Bass Booster**, **ReverbSC** or a combination of these. Enable the effects rack. In the recording dialog, check **Monitor in headphones** and choose that channel under **Headphone FX**. At Start, the monitor copies the effect settings into a separate processor. It uses the rack order and wet levels. The channel fader, mute and sends are independent. This keeps monitoring out of the project mix, exports and recorded WAVs.
+
+Use up to eight enabled effects. Racks with other plug-ins, linked controls, controllers or automation are unsupported. If the recorder reports a problem before Start, choose **No mixer effects** or set up a supported channel. Changing the mixer later does not change a running monitor. Muting the monitor clears its reverb tail.
 
 ## Loop takes
 
@@ -52,7 +69,7 @@ The limit is ten minutes **total** or 100 mono passes (50 stereo pairs), whichev
 - **Latency correction** advances a consistently late voice by trimming the beginning of the clip. The WAV stays intact. You can also enter a measured delay in milliseconds. Correction rounds to a song tick and is ignored if it would remove the entire take. After an accompanied take, LMMS remembers the last correction for an explicitly named input and output. Select both by name to enable reuse. Windows defaults can change, so they start at zero.
 - **Mic + song** needs a steady tempo with tempo automation and tempo controllers disabled. **Mic** records once at the playhead without playback, even if loop points are enabled. With looping off, both modes use the position at Start, including between beats and after the last clip. Hardware latency and drift require [loopback testing](Windows-recording-research.md#06-is-a-vocal-on-the-beat-at-both-ends-of-a-take).
 - A take stops at ten minutes. One full take needs about 110 MiB for its WAV. An isolated ten-minute test peaked near 331 MiB for the process at normal zoom. Extreme zoom can allocate another 220 MiB to display every sample. Large projects and additional takes need more memory. Start a new take for longer sessions.
-- Recording uses SDL input and playback. In this Windows build, SDL and PortAudio leave the microphone closed during ordinary playback. Monitoring is available only during recording. The recorder does not support live mixer plug-ins, punch-in, continuous drift correction or recording into existing clips. The dialog blocks editing and seeking until Stop. Split uses twice the mono disk space and can roughly double the memory used for new samples.
+- Recording uses SDL input and playback. In this Windows build, SDL and PortAudio leave the microphone closed during ordinary playback. Monitoring is available only during recording. The recorder does not support arbitrary mixer plug-ins, punch-in, continuous drift correction or recording into existing clips. The dialog blocks editing and seeking until Stop. Split and two-device recording each use twice the mono disk space and can roughly double the memory used for new samples.
 - A missing named input should be selected again explicitly. Some Windows drivers can substitute silence or reroute the system default after a disconnect. Check the meter and verify the result after any device change.
 
 ## Build and test
@@ -100,6 +117,8 @@ Say a few words during the 1.7 second mic test. If the signal is good, run one o
 | `--loops $mic` | About 2.6 seconds of silent backing. Checks ten passes, a partial pass, waveform accuracy, frame counts and an audible signal. |
 | `--split $mic` | Same test with a stereo input. Supply distinct sounds on each side. A mono device cannot pass this test. |
 | `--timing $mic $out 256` or `--timing $mic $out 1024` | Checks the same loops with a silent monitor queue. Measures software packet age and checks for gaps. The microphone signal is never sent to the output. |
+| `--timing-fx $mic $out 256` or `--timing-fx $mic $out 1024` | Runs the silent monitor test with a reference Amplifier and ReverbSC chain. Reports processed output frames. No mic audio goes to playback. |
+| `--pair $mic $secondMic` | Opens both named inputs for 12 seconds. Supply a distinct signal on each. Checks both files, timing and warnings, then deletes the temporary recordings. Use this only when ready to record both devices. |
 | `--playback $mic $out SDL` or `--playback $mic $out PortAudio` | Inspect Windows microphone activity during two seconds idle and two seconds of silent playback with a previously configured mic. This mode starts no recorder. |
 | `--chirps $mic $out` | Three quiet chirps through an LMMS sample track. Prints the delay in milliseconds. |
 | `--repeat $mic $out` | Ten takes alternating ticks 0 and 307 at 120 BPM. Prints suggested correction, predicted median error after tick rounding and spread. |

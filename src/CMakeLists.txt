@@ -38,6 +38,10 @@ LIST(APPEND LMMS_SRCS ${LMMS_COMMON_SRCS})
 if(LMMS_HAVE_VOCAL_RECORDER)
 	list(APPEND LMMS_SRCS
 		core/audio/VocalRecorder.cpp
+		core/audio/VocalMonitorEffects.cpp
+		../plugins/ReverbSC/base.c
+		../plugins/ReverbSC/revsc.c
+		../plugins/ReverbSC/dcblock.c
 		core/VocalTakeWriter.cpp
 		gui/modals/VocalRecordingDialog.cpp
 	)
